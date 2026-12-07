@@ -15,20 +15,20 @@ Built as a **0.63 W idle** fanless ARM64 home server with a **built-in battery U
 
 | Subsystem | Status | Verified Live Details |
 | :--- | :---: | :--- |
-| **Direct ABL Boot** | ✅ | Boots straight from OnePlus ABL into `Linux 7.0.0-hotdogb-vps+` (header v2, AVB, filtered HD1901 DTBO) |
+| **Direct ABL Boot** | ✅ | Boots straight from OnePlus ABL into hardened `Linux 7.0.0-hotdogb-vps+` (header v2, AVB, clean 143 B cmdline with **zero** `*_ignore_unused`, stripped HD1901 DTBO with 0 SPMI/`sdhc_2` conflicts) |
 | **8× Kryo 485 CPU (`schedutil`)** | ✅ | 4× A55 (1.79 GHz) + 3× A76 (2.42 GHz) + 1× Prime A76 (**2.96 GHz SM8150-AC boost**, 0 voltage errors) + `hotdogb-thermal-cap` 4-tier TSENS/battery daemon |
 | **PSCI CPU Idle & Idle Power** | ✅ | `WFI` + `cpu-sleep-0-0` active across all 3 clusters; **0.63 W** whole-system idle draw (DPMS off, 5 GHz Wi-Fi + Docker + USB active) |
 | **Adreno 640 GPU (`msm` + Turnip)** | ✅ | `/dev/dri/renderD128` + GMU v2.0.261 (`257..675 MHz` devfreq), Mesa **Turnip Vulkan 1.3** compute verified live (**92.5 GFLOPS** FP32 FMA, 0 SMMU faults) |
 | **Hexagon 690 CDSP (`fastrpc`)** | ✅ | `remoteproc1` (`cdsp.mdt` + 16 MiB `<4 GiB` `fastrpc_mem` + 8 IOMMU CBs), `/dev/fastrpc-cdsp` verified live (`FASTRPC_IOCTL_INIT_ATTACH -> OK`, 0 faults) |
-| **8 GB RAM + 128 GB UFS 3.0** | ✅ | 7.4 GiB usable RAM; **95.7 GB ext4** on `PARTNAME=userdata` (**177 MB/s** fsync writes, `UFS_HS_G3` + `UFS_PM_LVL_0`, 0 errors) |
+| **8 GB RAM + 2 GiB ZRAM + 128 GB UFS 3.0** | ✅ | 7.2 GiB usable RAM + 2 GiB `zram0` swap; **95.7 GB ext4** on `PARTNAME=userdata` (**177 MB/s** fsync writes, `UFS_HS_G3` + `UFS_PM_LVL_0`, 0 errors) |
 | **Native 90 Hz OLED + S3706A Touch** | ✅ | Qualcomm MDSS/DPU (`0x50000001`) + MIPI DSI `samsung,sofef03f` (**1080×2400 @ 90 Hz**, `underrun=0`), LP hardware backlight (`0..1023`), true DPMS power-off, Synaptics `S3706A` touch |
 | **USB-C PD 3.0 + DisplayPort / HDMI Alt-Mode** | ✅ | `pm8150b_typec` (`port0`: `dual`, PD 3.0, SVID `ff01` / VDO `0x00001c46` active), `mdss_dp` (`card1-DP-1`, 2-lane HBR2 DP/HDMI out via USB-C adapters/docks), `fsa4480`, `xhci-hcd`, `r8152`, composite NCM `172.16.42.1/24` + `ttyGS0` |
 | **WCN3990 Wi-Fi (2.4 & 5 GHz)** | ✅ | `rmtfs` + `tqftpserv` + `qcom_q6v5_mss` + `ath10k_snoc` with device's own packed `board-2.bin` (`wlan0`, **780 Mbps 80 MHz 5 GHz** verified live) |
 | **WCN3990 Bluetooth 5.1 (`btqca`)** | ✅ | `uart13` (`ttyHS0` + `hci_uart` + `btqca`, `crbtfw21.tlv`/`crnv21.bin` from `bluetooth_b`), `BlueZ 5.79`, `hotdogb-bt-init` deterministic BD_ADDR, live BR/EDR + BLE scanning verified |
-| **Native Docker + Firewall + VPN** | ✅ | **Docker 27.3.1** + Compose (`overlay2`, `cgroupfs v2`, `nft_compat`), `nftables` (`inet vps_filter`), WireGuard & Tailscale |
+| **Native Docker + Firewall + Hardening** | ✅ | **Docker 27.3.1** + Compose (`overlay2`, `cgroupfs v2`), boot-runlevel Docker-safe `nftables` (rate-limited SSH, WAN->Docker block), `STACKPROTECTOR_STRONG` + `HARDENED_USERCOPY` + `FORTIFY_SOURCE` + `SLAB_FREELIST_*`, WireGuard & Tailscale |
 | **24/7 Battery Charge Guard** | ✅ | `bq27411-0` fuel gauge + `pm8150b-charger` SMB5 live hardware charge-cutoff (**50–60%** cap + **45 °C** cutoff without dropping USB) |
 | **Dual-Linux Slot A/B Rollback** | ✅ | Stress-tested hands-free (`panic=3` crash loop on Slot `_b` -> ABL marked `_b` unbootable & auto-recovered to Golden Slot `_a` in ~65s, 0 button presses) |
-| **Qualcomm Venus VPU (`#3`)** | 🧪 | SM8150 Iris1 (`VIDEO.IR.1.2`, hw `5.10.2f`) boots & registers `/dev/video0` (4K dec) + `/dev/video1` (4K enc); frame-completion ETB blocker tracked in Issue `#3` |
+| **Qualcomm Venus VPU (`#3`)** | ✅ | SM8150 Iris1 (`VIDEO.IR.1.2`, hw `5.10.2f`): **1080p & 4K H.264 + HEVC hardware decode verified live** (`h264_v4l2m2m` / `hevc_v4l2m2m`, 0 SMMU faults); `venc` awaits upstream CVP/FastCVPD |
 
 ---
 
@@ -79,12 +79,15 @@ hotdogb-wifi-setup "<YOUR_SSID>" "<YOUR_PASSWORD>"
 ip -4 addr show wlan0
 ```
 
-### Split-Screen 90 Hz OLED / External DP-HDMI Console & Dashboard (`hotdogb-dash`)
-`/dev/tty1` runs a dedicated `tmux` split-screen session (`hotdogb-console.sh`) across both the built-in 90 Hz OLED and any connected USB-C DisplayPort/HDMI monitor: **top pane** = live VPS stats dashboard, **bottom pane** = focused interactive root shell ready for any **USB-C or Bluetooth keyboard** (typing wakes the screen automatically and keeps DP/HDMI monitors awake!).
+### Split-Screen 90 Hz OLED + On-Demand DP/HDMI Wayland Console (`hotdogb-dash`)
+`/dev/tty1` runs a dedicated `tmux` split-screen session (`hotdogb-console.sh`): **top pane** = flicker-free live VPS stats dashboard (~0.8 forks/s when sleeping), **bottom pane** = focused local terminal (defaults to `/bin/login` for security — run `passwd root` for local keyboard login, or `hotdogb-dash autologin 1` on a trusted home desk). When an external USB-C DisplayPort/HDMI monitor is hotplugged, a udev rule (`99-hotdogb-dp-hotplug.rules`) launches an on-demand **Wayland (`seatd` + `cage` + `foot`, or optional `sway`/`labwc`)** session on VT7 with **zero background processes when unplugged**.
 ```sh
-hotdogb-dash mode split          # Top dashboard + Bottom interactive terminal (default)
+hotdogb-dash mode split          # Top dashboard + Bottom terminal (default)
 hotdogb-dash mode dash           # Full-screen dashboard only
-hotdogb-dash mode term           # Full-screen interactive terminal only
+hotdogb-dash mode term           # Full-screen terminal only
+hotdogb-dash autologin 0|1       # Toggle local tty1 login prompt (default: 0 / login required)
+hotdogb-dash dp-session terminal # On-demand DP/HDMI session: terminal|sway|labwc|none
+hotdogb-dash dp-oled blank|dash  # OLED behavior while docked on external DP/HDMI monitor
 hotdogb-dash attach              # Mirror/control the live on-screen console over SSH
 hotdogb-dash displays            # Show DRM connectors (DSI-1 / DP-1), fb0, and USB/BT keyboards
 hotdogb-dash page 1              # 0:Overview  1:Docker  2:Network  3:Power/A-B
@@ -149,27 +152,29 @@ See [docs/MAINLINE-VPS-GUIDE.md](docs/MAINLINE-VPS-GUIDE.md) for the complete en
 ├── kernel/
 │   ├── config-hotdogb-base.aarch64                         # Base SM8150 ARM64 kernel config
 │   └── patches/
+│       ├── 0000-hotdogb-abl-head-and-ufs-quirks.patch      # ABL direct-entry head.S + APSS WDT disable + UFS HS-G3/DMA32/VPD
 │       ├── 0001-rmi4-irq-error-backoff.patch               # Synaptics S3706A touch IRQ storm backoff
 │       ├── 0002-hotdogb-legacy-kmalloc-dma-alignment.patch # 128-byte kmalloc DMA alignment (UFS stability)
-│       ├── 0003-media-venus-add-sm8150-support.patch       # SM8150 Iris1 Venus VPU bring-up (WIP, Issue #3)
+│       ├── 0003-media-venus-add-sm8150-support.patch       # SM8150 Iris1 Venus VPU (4K/1080p H.264 & HEVC hw decode)
 │       ├── 0004-drm-msm-dsi-hotdogb-dsc-and-noncontinuous-clock.patch # DSC all-slices-in-pkt + clear ABL continuous-clock
 │       └── 0005-drm-panel-samsung-sofef03f.patch           # Samsung SOFEF03F 60/90 Hz OLED + LP backlight + DPMS
 ├── scripts/
 │   ├── build-kernel-7.0.sh           # Auto-clones Nura SM8150 kernel, applies patches & builds Image/modules
-│   ├── build-filtered-dtbo.py        # Stock HD1901 DTBO filter (drops fragment@46/59/60, 4096-aligned, AVB)
+│   ├── build-filtered-dtbo.py        # Stock HD1901 DTBO filter (drops SPMI/UFS/sdhc_2/pcie0 conflicts, 4096-aligned, AVB)
 │   ├── filter-dtbo-overlay.py        # Self-contained DTBO external/local phandle fixup filter
 │   ├── build-vps-bootimg.sh          # Header-v2 AVB boot image + dynamic PARTNAME=userdata initramfs
-│   ├── build-vps-rootfs.sh           # Native x86_64 apk.static Alpine 3.21 ARM64 rootfs builder
-│   ├── hotdogb-ab-deploy.sh          # Safe hands-free Dual-Linux Slot A/B kernel deployer
+│   ├── build-vps-rootfs.sh           # Native x86_64 apk.static Alpine 3.21 ARM64 rootfs builder (RSA/SHA-256 verified)
+│   ├── hotdogb-ab-deploy.sh          # Safe hands-free Dual-Linux Slot A/B kernel deployer (Golden-slot guard + AVB check)
 │   └── fix-win11-adb-guid.ps1        # Windows 11 LineageOS USB ADB GUID helper
 ├── rootfs-overlay/usr/local/bin/
 │   ├── hotdogb-bt-init.sh            # WCN3990 Bluetooth 5.1 deterministic BD_ADDR initializer
 │   ├── hotdogb-charge-guard.sh       # 24/7 50–60% + 45 °C battery protection daemon
 │   ├── hotdogb-console.sh            # Split-screen OLED/DP tmux console (top dash + bottom terminal)
+│   ├── hotdogb-dp-session.sh         # On-demand DRM/Wayland DP/HDMI external monitor session (seatd + cage + foot)
 │   ├── hotdogb-thermal-cap.sh        # 4-tier TSENS CPU + battery thermal frequency cap daemon
 │   ├── hotdogb-stats-screen.sh       # Dynamic 90 Hz 1080×2400 OLED VPS stats dashboard + true DPMS sleep
-│   ├── hotdogb-touch-ctrl.py         # Synaptics S3706A touch + Vol/Power + OLED auto-sleep controller
-│   ├── hotdogb-dash                  # Live dashboard & hardware backlight runtime CLI
+│   ├── hotdogb-touch-ctrl.py         # Supervised Synaptics S3706A touch + Vol/Power + keyboard wake controller
+│   ├── hotdogb-dash                  # Live dashboard, DP session, autologin & backlight runtime CLI
 │   └── hotdogb-prepare-board.py      # Packs device bdwlan.* BDFs into ath10k board-2.bin
 └── docs/
     └── MAINLINE-VPS-GUIDE.md         # Full bring-up engineering log & hardware contracts

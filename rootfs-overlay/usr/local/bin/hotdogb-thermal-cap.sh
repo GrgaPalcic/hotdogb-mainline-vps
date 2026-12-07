@@ -3,6 +3,7 @@
 # Monitors Qualcomm TSENS CPU thermal zones + BQ27411 battery temperature and
 # smoothly caps policy0 (little), policy4 (big), and policy7 (prime 2.96 GHz)
 # max frequencies under sustained 24/7 Docker/AI load with hysteresis.
+# Uses cached zone paths and POSIX read builtins (zero subprocess forks per poll!).
 
 set -u
 
@@ -11,52 +12,41 @@ STATE_FILE="/run/hotdogb-thermal.state"
 POLL_SEC=5
 
 # Defaults (temperatures in millidegrees C; frequencies in kHz)
-# Tier 0 (Normal): full SM8150-AC performance (1.79 / 2.42 / 2.96 GHz)
-NORM_P0=1785600
-NORM_P4=2419200
-NORM_P7=2956800
+NORM_P0=1785600; NORM_P4=2419200; NORM_P7=2956800
+WARM_CPU_MC=72000; WARM_BAT_MC=40000; WARM_P0=1516800; WARM_P4=1920000; WARM_P7=2323200
+HOT_CPU_MC=82000;  HOT_BAT_MC=43000;  HOT_P0=1209600;  HOT_P4=1497600;  HOT_P7=1804800
+CRIT_CPU_MC=88000; CRIT_BAT_MC=45000; CRIT_P0=844800;  CRIT_P4=1056000; CRIT_P7=1171200
+HYST_CPU_MC=5000;  HYST_BAT_MC=2000
 
-# Tier 1 (Warm): CPU >= 72 C or Battery >= 40 C
-WARM_CPU_MC=72000
-WARM_BAT_MC=40000
-WARM_P0=1516800
-WARM_P4=1920000
-WARM_P7=2323200
+[ -r "$CONF" ] && . "$CONF" 2>/dev/null || true
 
-# Tier 2 (Hot): CPU >= 82 C or Battery >= 43 C
-HOT_CPU_MC=82000
-HOT_BAT_MC=43000
-HOT_P0=1209600
-HOT_P4=1497600
-HOT_P7=1804800
-
-# Tier 3 (Critical): CPU >= 88 C or Battery >= 45 C
-CRIT_CPU_MC=88000
-CRIT_BAT_MC=45000
-CRIT_P0=844800
-CRIT_P4=1056000
-CRIT_P7=1171200
-
-HYST_CPU_MC=5000
-HYST_BAT_MC=2000
-
-[ -r "$CONF" ] && . "$CONF"
+# Discover matching TSENS CPU/cluster/GPU thermal zone temp paths ONCE at startup
+CPU_TEMP_FILES=""
+for tz in /sys/class/thermal/thermal_zone*; do
+    [ -r "$tz/type" ] && [ -r "$tz/temp" ] || continue
+    read -r ty < "$tz/type" 2>/dev/null || continue
+    case "$ty" in
+        cpu*|cluster*|gpu-top*)
+            CPU_TEMP_FILES="$CPU_TEMP_FILES $tz/temp"
+            ;;
+    esac
+done
 
 pick_valid_freq() {
     pol="$1"
     target="$2"
     avail="/sys/devices/system/cpu/cpufreq/$pol/scaling_available_frequencies"
     [ -r "$avail" ] || { echo "$target"; return; }
+    read -r freqs < "$avail" 2>/dev/null || { echo "$target"; return; }
     best=""
-    for f in $(cat "$avail"); do
-        if [ "$f" -le "$target" ]; then
+    first=""
+    for f in $freqs; do
+        [ -z "$first" ] && first="$f"
+        if [ "$f" -le "$target" ] 2>/dev/null; then
             best="$f"
         fi
     done
-    if [ -z "$best" ]; then
-        best=$(awk '{print $1}' "$avail")
-    fi
-    echo "$best"
+    echo "${best:-${first:-$target}}"
 }
 
 apply_policy_cap() {
@@ -65,46 +55,40 @@ apply_policy_cap() {
     dir="/sys/devices/system/cpu/cpufreq/$pol"
     [ -d "$dir" ] || return 0
     freq=$(pick_valid_freq "$pol" "$target")
-    cur_min=$(cat "$dir/scaling_min_freq" 2>/dev/null || echo 0)
-    if [ "$cur_min" -gt "$freq" ]; then
-        hw_min=$(cat "$dir/cpuinfo_min_freq" 2>/dev/null || echo 300000)
+    cur_min=0
+    [ -r "$dir/scaling_min_freq" ] && read -r cur_min < "$dir/scaling_min_freq" 2>/dev/null || true
+    if [ "$cur_min" -gt "$freq" ] 2>/dev/null; then
+        hw_min=300000
+        [ -r "$dir/cpuinfo_min_freq" ] && read -r hw_min < "$dir/cpuinfo_min_freq" 2>/dev/null || true
         echo "$hw_min" > "$dir/scaling_min_freq" 2>/dev/null || true
     fi
     echo "$freq" > "$dir/scaling_max_freq" 2>/dev/null || true
 }
 
-read_max_cpu_mc() {
-    max_t=0
-    for tz in /sys/class/thermal/thermal_zone*; do
-        [ -r "$tz/type" ] && [ -r "$tz/temp" ] || continue
-        ty=$(cat "$tz/type" 2>/dev/null || true)
-        case "$ty" in
-            cpu*|cluster*|gpu-top*)
-                t=$(cat "$tz/temp" 2>/dev/null || echo 0)
-                [ "$t" -gt "$max_t" ] 2>/dev/null && max_t="$t"
-                ;;
-        esac
-    done
-    echo "$max_t"
-}
-
-read_bat_mc() {
-    if [ -r /sys/class/power_supply/bq27411-0/temp ]; then
-        t=$(cat /sys/class/power_supply/bq27411-0/temp 2>/dev/null || echo 0)
-        # power_supply temp is in tenths of deg C -> convert to millideg C
-        echo $((t * 100))
-    else
-        echo 0
-    fi
-}
-
 tier=0
 last_tier=-1
+BAT_TEMP_FILE="/sys/class/power_supply/bq27411-0/temp"
+P0_MAX_FILE="/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq"
+P4_MAX_FILE="/sys/devices/system/cpu/cpufreq/policy4/scaling_max_freq"
+P7_MAX_FILE="/sys/devices/system/cpu/cpufreq/policy7/scaling_max_freq"
 
 while true; do
-    [ -r "$CONF" ] && . "$CONF"
-    cpu_mc=$(read_max_cpu_mc)
-    bat_mc=$(read_bat_mc)
+    cpu_mc=0
+    for tf in $CPU_TEMP_FILES; do
+        t=0
+        read -r t < "$tf" 2>/dev/null || continue
+        [ "$t" -gt "$cpu_mc" ] 2>/dev/null && cpu_mc="$t"
+    done
+
+    bat_mc=0
+    if [ -r "$BAT_TEMP_FILE" ]; then
+        bt=0
+        read -r bt < "$BAT_TEMP_FILE" 2>/dev/null || bt=0
+        case "$bt" in
+            ''|*[!0-9-]*) bt=0 ;;
+        esac
+        bat_mc=$((bt * 100))
+    fi
 
     # Compute desired tier with upward trigger / downward hysteresis
     new_tier="$tier"
@@ -144,15 +128,12 @@ while true; do
         last_tier="$tier"
     fi
 
-    cat > "$STATE_FILE" <<EOF
-tier=$tier
-label=$label
-cpu_mc=$cpu_mc
-bat_mc=$bat_mc
-cap_p0_khz=$(cat /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq 2>/dev/null || echo 0)
-cap_p4_khz=$(cat /sys/devices/system/cpu/cpufreq/policy4/scaling_max_freq 2>/dev/null || echo 0)
-cap_p7_khz=$(cat /sys/devices/system/cpu/cpufreq/policy7/scaling_max_freq 2>/dev/null || echo 0)
-EOF
+    c0=0; c4=0; c7=0
+    [ -r "$P0_MAX_FILE" ] && read -r c0 < "$P0_MAX_FILE" 2>/dev/null || true
+    [ -r "$P4_MAX_FILE" ] && read -r c4 < "$P4_MAX_FILE" 2>/dev/null || true
+    [ -r "$P7_MAX_FILE" ] && read -r c7 < "$P7_MAX_FILE" 2>/dev/null || true
+    printf 'tier=%s\nlabel=%s\ncpu_mc=%s\nbat_mc=%s\ncap_p0_khz=%s\ncap_p4_khz=%s\ncap_p7_khz=%s\n' \
+        "$tier" "$label" "$cpu_mc" "$bat_mc" "$c0" "$c4" "$c7" > "$STATE_FILE"
 
     sleep "$POLL_SEC"
 done

@@ -26,10 +26,21 @@ AVBTOOL="${AVBTOOL:-$(command -v avbtool 2>/dev/null || echo "$TOOLS/avbtool")}"
 
 mkdir -p "$WORK_DIR" "$RELEASE_OUT" "$(dirname "$ALPINE_TAR")"
 if [ ! -s "$ALPINE_TAR" ]; then
-    echo "=== Downloading Alpine 3.21 aarch64 minirootfs ==="
-    LATEST=$(curl -sL "https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/aarch64/latest-releases.yaml" \
-        | awk '/file: alpine-minirootfs-.*-aarch64.tar.gz/{print $2; exit}')
-    curl -fL "https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/aarch64/$LATEST" -o "$ALPINE_TAR"
+    echo "=== Downloading & SHA-256 verifying Alpine 3.21 aarch64 minirootfs ==="
+    YAML=$(curl -fsSL "https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/aarch64/latest-releases.yaml")
+    LATEST=$(printf '%s\n' "$YAML" | awk '/file: alpine-minirootfs-.*-aarch64.tar.gz/{print $2; exit}')
+    EXPECTED_SHA=$(printf '%s\n' "$YAML" | awk -v f="$LATEST" '$1=="file:" && $2==f {found=1} found && $1=="sha256:" {print $2; exit}')
+    [ -n "$LATEST" ] && [ -n "$EXPECTED_SHA" ] || { echo "ERROR: Could not parse minirootfs filename/sha256 from latest-releases.yaml" >&2; exit 1; }
+    TMP_TAR="${ALPINE_TAR}.tmp"
+    curl -fsSL "https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/aarch64/$LATEST" -o "$TMP_TAR"
+    ACTUAL_SHA=$(sha256sum "$TMP_TAR" | awk '{print $1}')
+    if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+        rm -f "$TMP_TAR"
+        echo "ERROR: Alpine minirootfs SHA-256 mismatch! Expected $EXPECTED_SHA, got $ACTUAL_SHA" >&2
+        exit 1
+    fi
+    mv -f "$TMP_TAR" "$ALPINE_TAR"
+    echo "Verified $LATEST sha256=$ACTUAL_SHA"
 fi
 
 echo "=== [1/3] Building minimal standalone switch_root initramfs ==="
@@ -40,9 +51,26 @@ tar -xzf "$ALPINE_TAR" -C "$ROOTFS"
 mkdir -p "$ROOTFS"/{proc,sys,dev,run,tmp,newroot,sys/kernel/config}
 
 # Include static hotdogb-reboot helper in initramfs for software reboot-to-bootloader
-if [ -x "$HOME/hotdogb-mainline/vps-rootfs-build/rootfs/usr/local/bin/hotdogb-reboot" ]; then
-    mkdir -p "$ROOTFS/usr/local/bin"
-    cp "$HOME/hotdogb-mainline/vps-rootfs-build/rootfs/usr/local/bin/hotdogb-reboot" "$ROOTFS/usr/local/bin/hotdogb-reboot"
+HOTDOGB_REBOOT_BIN="${HOTDOGB_REBOOT_BIN:-$HOME/hotdogb-mainline/vps-rootfs-build/rootfs/usr/local/bin/hotdogb-reboot}"
+mkdir -p "$ROOTFS/usr/local/bin"
+if [ -x "$HOTDOGB_REBOOT_BIN" ]; then
+    cp "$HOTDOGB_REBOOT_BIN" "$ROOTFS/usr/local/bin/hotdogb-reboot"
+elif command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then
+    cat > "$WORK_DIR/hotdogb-reboot.c" <<'RCEOF'
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/syscall.h>
+#include <linux/reboot.h>
+int main(int argc, char **argv) {
+    sync();
+    if (argc >= 2 && strcmp(argv[1], "normal") != 0)
+        return syscall(SYS_reboot, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2, LINUX_REBOOT_CMD_RESTART2, argv[1]) != 0;
+    return syscall(SYS_reboot, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2, LINUX_REBOOT_CMD_RESTART, NULL) != 0;
+}
+RCEOF
+    aarch64-linux-gnu-gcc -O2 -static "$WORK_DIR/hotdogb-reboot.c" -o "$ROOTFS/usr/local/bin/hotdogb-reboot"
+    chmod 755 "$ROOTFS/usr/local/bin/hotdogb-reboot"
 fi
 
 cat > "$ROOTFS/init" <<'INITEOF'
@@ -61,6 +89,8 @@ start_usb() {
     G=/sys/kernel/config/usb_gadget/g1
     if [ ! -d "$G" ]; then
         mkdir -p "$G/strings/0x409" "$G/configs/c.1/strings/0x409" "$G/functions/ncm.usb0" "$G/functions/acm.GS0"
+        echo "02:00:74:68:01:01" > "$G/functions/ncm.usb0/host_addr" 2>/dev/null || true
+        echo "02:00:74:68:01:02" > "$G/functions/ncm.usb0/dev_addr" 2>/dev/null || true
         echo 0x1d6b > "$G/idVendor"; echo 0x0104 > "$G/idProduct"; echo 0x0200 > "$G/bcdUSB"; echo 0x0700 > "$G/bcdDevice"
         echo 0xEF > "$G/bDeviceClass"; echo 0x02 > "$G/bDeviceSubClass"; echo 0x01 > "$G/bDeviceProtocol"
         echo "hotdogb-7.0" > "$G/strings/0x409/serialnumber"
@@ -139,14 +169,27 @@ if [ -n "$ROOT_DEV" ]; then
     fi
 fi
 
-# Failsafe rescue shell over USB NCM (172.16.42.1) + ACM (ttyGS0) + tty0
+# Bounded failsafe rescue window over USB NCM + ACM (ttyGS0):
+# Wait up to 60s for interactive rescue input if hotdogb.debug_serial=1 is set;
+# otherwise reboot/panic promptly so OnePlus ABL exhausts A/B retries and rolls back
+# automatically to the Golden Linux slot (fixing #12 initramfs rollback deadlock!).
 exec >/dev/tty0 2>&1
-echo "!!! [hotdogb-initramfs] Failed to mount rootfs ($ROOT_DEV) — USB rescue shell active on ttyGS0 !!!"
-start_usb
-while true; do
-    [ -c /dev/ttyGS0 ] && setsid sh -c 'exec sh </dev/ttyGS0 >/dev/ttyGS0 2>&1'
-    sleep 2
-done
+echo "!!! [hotdogb-initramfs] Failed to mount rootfs ($ROOT_DEV) !!!"
+if grep -qw "hotdogb.debug_serial=1" /proc/cmdline 2>/dev/null; then
+    echo "!!! hotdogb.debug_serial=1 active: USB rescue shell on ttyGS0 (60s auto-rollback if idle) !!!"
+    start_usb
+    if [ -c /dev/ttyGS0 ]; then
+        timeout 60 setsid sh -c 'exec sh </dev/ttyGS0 >/dev/ttyGS0 2>&1' || true
+    else
+        sleep 15
+    fi
+else
+    echo "!!! Triggering automatic A/B rollback reboot in 10s (pass hotdogb.debug_serial=1 for rescue shell) !!!"
+    sleep 10
+fi
+sync
+echo 1 > /proc/sys/kernel/sysrq 2>/dev/null || true
+echo c > /proc/sysrq-trigger 2>/dev/null || reboot -f
 INITEOF
 chmod +x "$ROOTFS/init"
 
@@ -154,8 +197,13 @@ echo "=== [2/3] Packing initramfs-vps.cpio.gz ==="
 (cd "$ROOTFS" && find . -print0 | cpio --null -ov --format=newc 2>/dev/null | gzip -9) > "$WORK_DIR/initramfs-vps.cpio.gz"
 
 echo "=== [3/3] Packing 96 MiB AVB-verified boot-hotdogb-7.0-vps-avb.img ==="
-CMDLINE="clk_ignore_unused pd_ignore_unused regulator_ignore_unused no_console_suspend panic=3 iommu.passthrough=0 arm-smmu.disable_bypass=0 console=tty0 fbcon=map:0 fbcon=font:TER16x32 consoleblank=0 loglevel=4"
+CMDLINE="${KERNEL_CMDLINE:-no_console_suspend panic=3 iommu.passthrough=0 arm-smmu.disable_bypass=0 console=tty0 fbcon=map:0 fbcon=font:TER16x32 consoleblank=0 loglevel=4}"
+[ -n "${CMDLINE_EXTRA:-}" ] && CMDLINE="$CMDLINE $CMDLINE_EXTRA"
 echo "Cmdline (${#CMDLINE} bytes): $CMDLINE"
+if [ "${#CMDLINE}" -gt 511 ]; then
+    echo "ERROR: Primary cmdline exceeds 511-byte ABL header-v2 limit (${#CMDLINE} bytes)!" >&2
+    exit 1
+fi
 
 RAW_IMG="$WORK_DIR/boot-hotdogb-7.0-vps-raw.img"
 AVB_IMG="$WORK_DIR/boot.img"

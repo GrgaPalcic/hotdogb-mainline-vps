@@ -18,14 +18,40 @@ import shutil
 
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
 REPO_DIR = SCRIPT_DIR.parent
-STOCK_DTBO = pathlib.Path(os.environ.get("STOCK_DTBO", REPO_DIR / "backups/dtbo_b.img"))
+def _default_stock_dtbo() -> pathlib.Path:
+    for cand in (
+        REPO_DIR / "backups/dtbo_b.img",
+        REPO_DIR.parent / "backups/HD1901/dtbo_b.img",
+    ):
+        if cand.exists():
+            return cand
+    return REPO_DIR / "backups/dtbo_b.img"
+
+
+STOCK_DTBO = pathlib.Path(os.environ.get("STOCK_DTBO", _default_stock_dtbo()))
 MAINLINE_DTB = pathlib.Path(os.environ.get("MAINLINE_DTB", pathlib.Path.home() / "hotdogb-mainline/build-7.0/arch/arm64/boot/dts/qcom/sm8150-oneplus-hotdogb.dtb"))
 FILTER_SCRIPT = pathlib.Path(os.environ.get("FILTER_SCRIPT", SCRIPT_DIR / "filter-dtbo-overlay.py"))
 AVBTOOL = os.environ.get("AVBTOOL") or shutil.which("avbtool") or str(pathlib.Path.home() / "hotdogb-mainline/tools/avbtool")
 WIN_OUT = pathlib.Path(os.environ.get("OUT_DTBO", REPO_DIR / "out/dtbo_b-hotdogb-filtered.img"))
 PARTITION_SIZE = 25165824  # 24 MiB
 TARGET_ENTRIES = (2, 3, 4)
-DROP_FRAGMENTS = ("fragment@46", "fragment@59", "fragment@60")
+# Drop stock Android fragments that conflict with mainline DTS:
+#   fragment@0/2/4/112: duplicate SPMI PMICs (0-00..0-05 -EEXIST warnings + qpnp-smb5)
+#   fragment@46: mutates /soc@0 address/size cells
+#   fragment@59/60: vendor UFS PHY & HC
+#   fragment@62: phantom sdhc_2 (8804000.mmc, blocks gcc-sm8150 sync_state)
+#   fragment@98: unused pcie0
+DROP_FRAGMENTS = (
+    "fragment@0",
+    "fragment@2",
+    "fragment@4",
+    "fragment@46",
+    "fragment@59",
+    "fragment@60",
+    "fragment@62",
+    "fragment@98",
+    "fragment@112",
+)
 
 
 def main():

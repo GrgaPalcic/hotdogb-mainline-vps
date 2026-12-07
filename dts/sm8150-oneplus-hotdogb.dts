@@ -43,6 +43,12 @@
 		compatible = "simple-battery";
 		device-chemistry = "lithium-ion-polymer";
 		charge-full-design-microamp-hours = <3800000>;
+		/*
+		 * Intentionally omit energy-full-design-microwatt-hours:
+		 * setting both charge-full-design and energy-full-design triggers
+		 * bq27xxx_battery_set_config() -> NVM write + BQ27XXX_RESET over I2C,
+		 * which trips PMIC/900E CrashDump on HD1901's BQ27411 gauge.
+		 */
 		voltage-min-design-microvolt = <3300000>;
 		voltage-max-design-microvolt = <4400000>;
 		/* Conservative limits for 24/7 VPS safety */
@@ -175,18 +181,6 @@
 		regulator-max-microvolt = <1>;
 		regulator-always-on;
 		regulator-boot-on;
-	};
-
-	/* Compatibility symbol aliases for filtered HD1901 bootloader DTBO */
-	__symbols__ {
-		ufsphy_mem = "/soc@0/phy@1d87000";
-		ufshc_mem = "/soc@0/ufshc@1d84000";
-		pm8150_l5 = "/soc@0/rsc@18200000/pm8150-rpmh-regulators/ldo5";
-		pm8150l_l3 = "/soc@0/rsc@18200000/pm8150l-rpmh-regulators/ldo3";
-		pm8150_l10 = "/soc@0/rsc@18200000/pm8150-rpmh-regulators/ldo10";
-		pm8150_l9 = "/soc@0/rsc@18200000/pm8150-rpmh-regulators/ldo9";
-		pm8150_s4 = "/pm8150-s4";
-		pm8150l_s8 = "/soc@0/rsc@18200000/pm8150l-rpmh-regulators/smps8";
 	};
 };
 
@@ -524,10 +518,6 @@
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
 		};
 	};
-};
-
-&gpu {
-	status = "disabled";
 };
 
 &pon {

@@ -1,5 +1,5 @@
 diff --git a/drivers/media/platform/qcom/venus/core.c b/drivers/media/platform/qcom/venus/core.c
-index 7e639760c..fb48c068b 100644
+index 7e639760c..d219a0339 100644
 --- a/drivers/media/platform/qcom/venus/core.c
 +++ b/drivers/media/platform/qcom/venus/core.c
 @@ -495,6 +495,9 @@ static int venus_probe(struct platform_device *pdev)
@@ -12,7 +12,20 @@ index 7e639760c..fb48c068b 100644
  	ret = pm_runtime_put_sync(dev);
  	if (ret) {
  		pm_runtime_get_noresume(dev);
-@@ -1119,6 +1122,51 @@ static const struct venus_resources qcm2290_res = {
+@@ -877,10 +880,9 @@ static const struct venus_resources sdm845_res_v2 = {
+ 	.clks = {"core", "iface", "bus" },
+ 	.clks_num = 3,
+ 	.vcodec0_clks = { "vcodec0_core", "vcodec0_bus" },
+-	.vcodec1_clks = { "vcodec1_core", "vcodec1_bus" },
+ 	.vcodec_clks_num = 2,
+-	.vcodec_pmdomains = (const char *[]) { "venus", "vcodec0", "vcodec1" },
+-	.vcodec_pmdomains_num = 3,
++	.vcodec_pmdomains = (const char *[]) { "venus", "vcodec0" },
++	.vcodec_pmdomains_num = 2,
+ 	.opp_pmdomain = (const char *[]) { "cx" },
+ 	.vcodec_num = 2,
+ 	.max_load = 3110400,	/* 4096x2160@90 */
+@@ -1119,6 +1121,47 @@ static const struct venus_resources qcm2290_res = {
  	.min_fw = &min_fw,
  };
  
@@ -25,10 +38,6 @@ index 7e639760c..fb48c068b 100644
 +	{ 0, 200000000 },
 +};
 +
-+static const struct hfi_ubwc_config sm8150_ubwc_config = {
-+	0, 0, {1, 1, 1, 0, 0, 0}, 8, 32, 15, 0, 0, {0, 0}
-+};
-+
 +static const struct venus_resources sm8150_res = {
 +	.freq_tbl = sm8150_freq_table,
 +	.freq_tbl_size = ARRAY_SIZE(sm8150_freq_table),
@@ -36,7 +45,7 @@ index 7e639760c..fb48c068b 100644
 +	.bw_tbl_enc_size = ARRAY_SIZE(sm8250_bw_table_enc),
 +	.bw_tbl_dec = sm8250_bw_table_dec,
 +	.bw_tbl_dec_size = ARRAY_SIZE(sm8250_bw_table_dec),
-+	.ubwc_conf = &sm8150_ubwc_config,
++	.ubwc_conf = NULL,
 +	.clks = { "core", "iface", "bus" },
 +	.clks_num = 3,
 +	.vcodec0_clks = { "vcodec0_core", "vcodec0_bus" },
@@ -53,7 +62,7 @@ index 7e639760c..fb48c068b 100644
 +	.vmem_addr = 0,
 +	.dma_mask = 0xe0000000 - 1,
 +	.cp_start = 0,
-+	.cp_size = 0x70800000,
++	.cp_size = 0x25800000,
 +	.cp_nonpixel_start = 0x1000000,
 +	.cp_nonpixel_size = 0x24800000,
 +	.fwname = "qcom/venus-5.4/venus.mdt",
@@ -64,7 +73,7 @@ index 7e639760c..fb48c068b 100644
  static const struct of_device_id venus_dt_match[] = {
  	{ .compatible = "qcom,msm8916-venus", .data = &msm8916_res, },
  	{ .compatible = "qcom,msm8996-venus", .data = &msm8996_res, },
-@@ -1129,6 +1177,7 @@ static const struct of_device_id venus_dt_match[] = {
+@@ -1129,6 +1172,7 @@ static const struct of_device_id venus_dt_match[] = {
  	{ .compatible = "qcom,sdm660-venus", .data = &sdm660_res, },
  	{ .compatible = "qcom,sdm845-venus", .data = &sdm845_res, },
  	{ .compatible = "qcom,sdm845-venus-v2", .data = &sdm845_res_v2, },
@@ -88,8 +97,46 @@ index 47b99d5b5..0b093c883 100644
  	ret = sscanf(img_ver, "14:VIDEO.VE.%u.%u-%u",
  		     &core->venus_ver.major, &core->venus_ver.minor, &core->venus_ver.rev);
  	if (ret)
+diff --git a/drivers/media/platform/qcom/venus/hfi_venus.c b/drivers/media/platform/qcom/venus/hfi_venus.c
+index bd82066bb..37b1dfdd7 100644
+--- a/drivers/media/platform/qcom/venus/hfi_venus.c
++++ b/drivers/media/platform/qcom/venus/hfi_venus.c
+@@ -477,6 +477,9 @@ static int venus_boot_core(struct venus_hfi_device *hdev)
+ 		mask_val = readl(wrapper_base + WRAPPER_INTR_MASK);
+ 		mask_val &= ~(WRAPPER_INTR_MASK_A2HWD_BASK_V6 |
+ 			      WRAPPER_INTR_MASK_A2HCPU_MASK);
++	} else if (IS_IRIS1(hdev->core)) {
++		mask_val = readl(wrapper_base + WRAPPER_INTR_MASK);
++		mask_val &= ~(0x10 | WRAPPER_INTR_MASK_A2HCPU_MASK);
+ 	} else {
+ 		mask_val = WRAPPER_INTR_MASK_A2HVCODEC_MASK;
+ 	}
+@@ -542,6 +545,14 @@ static int venus_run(struct venus_hfi_device *hdev)
+ 	 */
+ 	venus_set_registers(hdev);
+ 
++	if (IS_IRIS1(hdev->core)) {
++		/* SM8150 Iris1 (VPU5): clock_config_on_enable_vpu5 + setup_dsp_uc_memmap_vpu5 */
++		writel(0, hdev->core->wrapper_base + WRAPPER_CPU_CGC_DIS);
++		writel(0, hdev->core->wrapper_base + WRAPPER_CPU_CLOCK_CONFIG);
++		writel(hdev->ifaceq_table.da, cpu_cs_base + 0x34);
++		writel(hdev->ifaceq_table.da, cpu_cs_base + 0x38);
++		writel(SHARED_QSIZE, cpu_cs_base + 0x3c);
++	}
+ 	writel(hdev->ifaceq_table.da, cpu_cs_base + UC_REGION_ADDR);
+ 	writel(SHARED_QSIZE, cpu_cs_base + UC_REGION_SIZE);
+ 	writel(hdev->ifaceq_table.da, cpu_cs_base + CPU_CS_SCIACMDARG2);
+@@ -960,7 +971,7 @@ static int venus_sys_set_default_properties(struct venus_hfi_device *hdev)
+ 			dev_warn(dev, "setting idle response ON failed (%d)\n", ret);
+ 	}
+ 
+-	ret = venus_sys_set_power_control(hdev, venus_fw_low_power_mode);
++	ret = venus_sys_set_power_control(hdev, IS_IRIS1(hdev->core) ? false : venus_fw_low_power_mode);
+ 	if (ret)
+ 		dev_warn(dev, "setting hw power collapse ON failed (%d)\n",
+ 			 ret);
 diff --git a/drivers/media/platform/qcom/venus/pm_helpers.c b/drivers/media/platform/qcom/venus/pm_helpers.c
-index f0269524a..fe8b86cad 100644
+index f0269524a..30fa52bc2 100644
 --- a/drivers/media/platform/qcom/venus/pm_helpers.c
 +++ b/drivers/media/platform/qcom/venus/pm_helpers.c
 @@ -59,7 +59,7 @@ static int core_clks_enable(struct venus_core *core)
@@ -101,3 +148,46 @@ index f0269524a..fe8b86cad 100644
  			ret = clk_set_rate(core->clks[i], freq);
  			if (ret)
  				goto err;
+@@ -457,6 +457,9 @@ static int poweroff_coreid(struct venus_core *core, unsigned int coreid_mask)
+ {
+ 	int ret;
+ 
++	if (IS_IRIS1(core))
++		return 0;
++
+ 	if (coreid_mask & VIDC_CORE_ID_1) {
+ 		ret = vcodec_control_v4(core, VIDC_CORE_ID_1, true);
+ 		if (ret)
+@@ -500,6 +503,9 @@ static int poweron_coreid(struct venus_core *core, unsigned int coreid_mask)
+ {
+ 	int ret;
+ 
++	if (IS_IRIS1(core))
++		return 0;
++
+ 	if (coreid_mask & VIDC_CORE_ID_1) {
+ 		ret = pm_runtime_get_sync(core->pmdomains->pd_devs[1]);
+ 		if (ret < 0)
+@@ -1045,7 +1051,22 @@ static int core_power_v4(struct venus_core *core, int on)
+ 		ret = core_clks_enable(core);
+ 		if (ret < 0 && pmctrl)
+ 			pm_runtime_put_sync(pmctrl);
++		if (!ret && IS_IRIS1(core) && core->pmdomains) {
++			if (core->pmdomains->pd_devs[1]) {
++				ret = pm_runtime_resume_and_get(core->pmdomains->pd_devs[1]);
++				if (!ret) {
++					dev_pm_genpd_set_hwmode(core->pmdomains->pd_devs[1], false);
++					ret = vcodec_clks_enable(core, core->vcodec0_clks);
++				}
++			}
++		}
+ 	} else {
++		if (IS_IRIS1(core) && core->pmdomains) {
++			if (core->pmdomains->pd_devs[1]) {
++				vcodec_clks_disable(core, core->vcodec0_clks);
++				pm_runtime_put_sync(core->pmdomains->pd_devs[1]);
++			}
++		}
+ 		/* Drop the performance state vote */
+ 		if (core->opp_pmdomain)
+ 			dev_pm_opp_set_rate(dev, 0);

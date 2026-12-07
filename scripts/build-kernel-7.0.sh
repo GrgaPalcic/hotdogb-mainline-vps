@@ -27,166 +27,13 @@ git checkout -f "$KERNEL_TAG"
 git clean -fd
 git checkout -B hotdogb-vps-7.0
 
-echo "=== [2/5] Applying minimal hotdogb 7.0 patches ==="
+echo "=== [2/5] Applying modular hotdogb 7.0 patch series (kernel/patches/*.patch) ==="
+for p in "$PATCH_DIR"/*.patch; do
+    echo "  Applying $(basename "$p") ..."
+    patch -p1 < "$p"
+done
 
-# Patch 1: Direct OnePlus ABL entry + disable inherited APSS watchdog in arch/arm64/kernel/head.S
-python3 - <<'PYEOF'
-path = "arch/arm64/kernel/head.S"
-s = open(path).read()
-
-old_hdr = """\tefi_signature_nop\t\t\t// special NOP to identity as PE/COFF executable
-\tb\tprimary_entry\t\t\t// branch to kernel start, magic
-\t.quad\t0\t\t\t\t// Image load offset from start of RAM, little-endian
-\tle64sym\t_kernel_size_le\t\t\t// Effective size of kernel image, little-endian"""
-
-new_hdr = """#ifdef CONFIG_EFI
-\tefi_signature_nop\t\t\t// special NOP to identity as PE/COFF executable
-\tb\tprimary_entry\t\t\t// branch to kernel start, magic
-#else
-\tb\tprimary_entry\t\t\t// stock Android ABL entry layout
-\t.long\t0\t\t\t\t// reserved / stock-compatible code1
-#endif
-\t.quad\t0x00080000\t\t\t// Image load offset from start of RAM, little-endian
-\t.quad\t0x01ad0000\t\t\t// Proven OnePlus SM8150 ABL direct-entry window"""
-
-assert old_hdr in s, "head.S header block not found"
-s = s.replace(old_hdr, new_hdr, 1)
-
-old_entry = """SYM_CODE_START(primary_entry)
-\tbl\trecord_mmu_state"""
-
-new_entry = """SYM_CODE_START(primary_entry)
-\t/* First-instruction APSS watchdog disable (prevents inherited ABL WDT reset) */
-\tmovz\tx9, #0x17c1, lsl #16\t\t// APSS WDT: 0x17c10000
-\tstr\twzr, [x9, #0x08]\t\t// WDT0_EN = 0
-\tdsb\tsy
-
-\tbl\trecord_mmu_state"""
-
-assert old_entry in s, "head.S primary_entry block not found"
-s = s.replace(old_entry, new_entry, 1)
-open(path, "w").write(s)
-print("Patched arch/arm64/kernel/head.S OK")
-PYEOF
-
-# Patch 2: Restore legacy UFS hardirq completions on SM8150 (prevents write timeouts)
-python3 - <<'PYEOF'
-path = "drivers/ufs/core/ufshcd.c"
-s = open(path).read()
-
-old_fn = "static irqreturn_t ufshcd_threaded_intr(int irq, void *__hba)"
-new_fn = "static irqreturn_t ufshcd_intr(int irq, void *__hba)"
-assert old_fn in s, "ufshcd_threaded_intr not found"
-
-# Remove the wrapper ufshcd_intr that just returned IRQ_WAKE_THREAD
-import re
-wrapper_re = re.compile(
-    r"/\*\*\n \* ufshcd_intr - Main interrupt service routine.*?\nstatic irqreturn_t ufshcd_intr\(int irq, void \*__hba\)\n\{.*?\n\}\n\n",
-    re.S,
-)
-assert wrapper_re.search(s), "ufshcd_intr wrapper not found"
-s = wrapper_re.sub("", s, count=1)
-s = s.replace(old_fn, new_fn, 1)
-
-old_req = """\terr = devm_request_threaded_irq(dev, irq, ufshcd_intr, ufshcd_threaded_intr,
-\t\t\t\t\tIRQF_ONESHOT | IRQF_SHARED, UFSHCD, hba);"""
-new_req = """\terr = devm_request_irq(dev, irq, ufshcd_intr, IRQF_SHARED, UFSHCD, hba);"""
-assert old_req in s, "devm_request_threaded_irq call not found"
-s = s.replace(old_req, new_req, 1)
-
-# Samsung KLUDG4UHDB-B2D1 (OnePlus 7T) full-page VPD compatibility (avoids 4-byte probe retry stall)
-vpd_anchor = "\t/* Mode sense(6) is not supported by UFS, so use Mode sense(10) */\n\tsdev->use_10_for_ms = 1;"
-vpd_patch = """\tif (hba->dev_info.wmanufacturerid == UFS_VENDOR_SAMSUNG &&
-\t    hba->dev_info.model &&
-\t    !strncmp(hba->dev_info.model, "KLUDG4UHDB-B2D1", 14)) {
-\t\tsdev->no_vpd_size = 1;
-\t\tdev_info(hba->dev, "hotdogb: Samsung KLUDG4UHDB-B2D1 full-page VPD enabled\\n");
-\t}
-
-""" + vpd_anchor
-assert vpd_anchor in s, "ufshcd use_10_for_ms anchor not found"
-s = s.replace(vpd_anchor, vpd_patch, 1)
-
-open(path, "w").write(s)
-print("Patched drivers/ufs/core/ufshcd.c OK")
-PYEOF
-
-# Patch 2b: Constrain SM8150 UFS DMA mask to 32-bit (required on 8 GiB direct boot)
-python3 - <<'PYEOF'
-path = "drivers/ufs/host/ufs-qcom.c"
-s = open(path).read()
-if "ufs_qcom_set_dma_mask" not in s:
-    if "#include <linux/dma-mapping.h>" not in s:
-        s = s.replace("#include <linux/delay.h>\n", "#include <linux/delay.h>\n#include <linux/dma-mapping.h>\n", 1)
-    anchor = "static const struct ufs_hba_variant_ops ufs_hba_qcom_vops = {"
-    assert anchor in s, "ufs_hba_qcom_vops not found"
-    helper = """static int ufs_qcom_set_dma_mask(struct ufs_hba *hba)
-{
-\tif (of_device_is_compatible(hba->dev->of_node, "qcom,sm8150-ufshc")) {
-\t\tdev_info(hba->dev, "SM8150 UFS DMA mask constrained to 32-bit\\n");
-\t\treturn dma_set_mask_and_coherent(hba->dev, DMA_BIT_MASK(32));
-\t}
-\tif (hba->capabilities & MASK_64_ADDRESSING_SUPPORT &&
-\t    !dma_set_mask_and_coherent(hba->dev, DMA_BIT_MASK(64)))
-\t\treturn 0;
-\treturn dma_set_mask_and_coherent(hba->dev, DMA_BIT_MASK(32));
-}
-
-"""
-    s = s.replace(anchor, helper + anchor + "\n\t.set_dma_mask\t\t= ufs_qcom_set_dma_mask,", 1)
-    hp_anchor = "\thost_params->hs_tx_gear = host_params->hs_rx_gear = ufs_qcom_get_hs_gear(hba);"
-    hp_fix = """\tif (of_device_is_compatible(hba->dev->of_node, "qcom,sm8150-ufshc")) {
-\t\thost_params->hs_tx_gear = host_params->hs_rx_gear = UFS_HS_G3;
-\t\thost->phy_gear = UFS_HS_G3;
-\t\tdev_info(hba->dev, "SM8150 UFS capped to HS-G3 (avoids HS-G4 PA/DL error storm)\\n");
-\t} else {
-\t\thost_params->hs_tx_gear = host_params->hs_rx_gear = ufs_qcom_get_hs_gear(hba);
-\t}"""
-    assert hp_anchor in s, "ufs_qcom_set_host_params anchor not found"
-    s = s.replace(hp_anchor, hp_fix, 1)
-    caps_anchor = """static void ufs_qcom_set_caps(struct ufs_hba *hba)
-{
-\thba->caps |= UFSHCD_CAP_CLK_GATING | UFSHCD_CAP_HIBERN8_WITH_CLK_GATING;
-\thba->caps |= UFSHCD_CAP_CLK_SCALING | UFSHCD_CAP_WB_WITH_CLK_SCALING;
-\thba->caps |= UFSHCD_CAP_AUTO_BKOPS_SUSPEND;
-\thba->caps |= UFSHCD_CAP_WB_EN;
-\thba->caps |= UFSHCD_CAP_AGGR_POWER_COLLAPSE;
-\thba->caps |= UFSHCD_CAP_RPM_AUTOSUSPEND;
-
-\tufs_qcom_set_host_caps(hba);
-}"""
-    caps_fix = """static void ufs_qcom_set_caps(struct ufs_hba *hba)
-{
-\tif (of_device_is_compatible(hba->dev->of_node, "qcom,sm8150-ufshc")) {
-\t\t/* Keep SM8150 UFS active (no hibern8/clkgate/rpm autosuspend deadlocks) */
-\t\thba->caps |= UFSHCD_CAP_WB_EN;
-\t\thba->rpm_lvl = hba->spm_lvl = UFS_PM_LVL_0;
-\t\tdev_info(hba->dev, "SM8150 UFS PM disabled (UFS_PM_LVL_0, no hibern8/clkgate)\\n");
-\t} else {
-\t\thba->caps |= UFSHCD_CAP_CLK_GATING | UFSHCD_CAP_HIBERN8_WITH_CLK_GATING;
-\t\thba->caps |= UFSHCD_CAP_CLK_SCALING | UFSHCD_CAP_WB_WITH_CLK_SCALING;
-\t\thba->caps |= UFSHCD_CAP_AUTO_BKOPS_SUSPEND;
-\t\thba->caps |= UFSHCD_CAP_WB_EN;
-\t\thba->caps |= UFSHCD_CAP_AGGR_POWER_COLLAPSE;
-\t\thba->caps |= UFSHCD_CAP_RPM_AUTOSUSPEND;
-\t}
-
-\tufs_qcom_set_host_caps(hba);
-}"""
-    assert caps_anchor in s, "ufs_qcom_set_caps anchor not found"
-    s = s.replace(caps_anchor, caps_fix, 1)
-    open(path, "w").write(s)
-    print("Patched drivers/ufs/host/ufs-qcom.c (DMA32 + HS-G3 + UFS_PM_LVL_0) OK")
-PYEOF
-
-# Patch 3: Synaptics S3706A/B RMI4 touch IRQ backoff + HD1901 legacy 128-byte kmalloc DMA alignment + SM8150 Venus VPU + Native DSI/SOFEF03F panel
-patch -p1 < "$PATCH_DIR/0001-rmi4-irq-error-backoff.patch"
-patch -p1 < "$PATCH_DIR/0002-hotdogb-legacy-kmalloc-dma-alignment.patch"
-patch -p1 < "$PATCH_DIR/0003-media-venus-add-sm8150-support.patch"
-patch -p1 < "$PATCH_DIR/0004-drm-msm-dsi-hotdogb-dsc-and-noncontinuous-clock.patch"
-patch -p1 < "$PATCH_DIR/0005-drm-panel-samsung-sofef03f.patch"
-
-# Patch 4: Install our HD1901 (hotdogb) DTS
+# Install our HD1901 (hotdogb) DTS
 cp "$PORT_DIR/dts/sm8150-oneplus-hotdogb.dts" arch/arm64/boot/dts/qcom/sm8150-oneplus-hotdogb.dts
 if ! grep -q "DTC_FLAGS_sm8150-oneplus-hotdogb" arch/arm64/boot/dts/qcom/Makefile; then
     sed -i 's/dtb-\$(CONFIG_ARCH_QCOM)\t+= sm8150-oneplus-hotdogb.dtb/DTC_FLAGS_sm8150-oneplus-hotdogb := -@\ndtb-$(CONFIG_ARCH_QCOM)\t+= sm8150-oneplus-hotdogb.dtb/' arch/arm64/boot/dts/qcom/Makefile
@@ -326,8 +173,13 @@ CFG="$OUT_DIR/.config"
     --enable SCSI_UFS_QCOM \
     --enable PHY_QCOM_QMP_UFS \
     --enable EXT4_FS \
-    --enable F2FS_FS \
     --enable OVERLAY_FS \
+    --disable RTC_HCTOSYS \
+    --enable STACKPROTECTOR_STRONG \
+    --enable HARDENED_USERCOPY \
+    --enable FORTIFY_SOURCE \
+    --enable SLAB_FREELIST_HARDENED \
+    --enable SLAB_FREELIST_RANDOM \
     --enable CGROUPS \
     --enable MEMCG \
     --enable BLK_CGROUP \

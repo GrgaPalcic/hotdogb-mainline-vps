@@ -1,0 +1,180 @@
+diff --git a/arch/arm64/kernel/head.S b/arch/arm64/kernel/head.S
+index 87a822e5c..db5a429a3 100644
+--- a/arch/arm64/kernel/head.S
++++ b/arch/arm64/kernel/head.S
+@@ -58,10 +58,15 @@
+ 	/*
+ 	 * DO NOT MODIFY. Image header expected by Linux boot-loaders.
+ 	 */
++#ifdef CONFIG_EFI
+ 	efi_signature_nop			// special NOP to identity as PE/COFF executable
+ 	b	primary_entry			// branch to kernel start, magic
+-	.quad	0				// Image load offset from start of RAM, little-endian
+-	le64sym	_kernel_size_le			// Effective size of kernel image, little-endian
++#else
++	b	primary_entry			// stock Android ABL entry layout
++	.long	0				// reserved / stock-compatible code1
++#endif
++	.quad	0x00080000			// Image load offset from start of RAM, little-endian
++	.quad	0x01ad0000			// Proven OnePlus SM8150 ABL direct-entry window
+ 	le64sym	_kernel_flags_le		// Informative flags, little-endian
+ 	.quad	0				// reserved
+ 	.quad	0				// reserved
+@@ -83,6 +88,11 @@
+ 	 *  x21        primary_entry() .. start_kernel()        FDT pointer passed at boot in x0
+ 	 */
+ SYM_CODE_START(primary_entry)
++	/* First-instruction APSS watchdog disable (prevents inherited ABL WDT reset) */
++	movz	x9, #0x17c1, lsl #16		// APSS WDT: 0x17c10000
++	str	wzr, [x9, #0x08]		// WDT0_EN = 0
++	dsb	sy
++
+ 	bl	record_mmu_state
+ 	bl	preserve_boot_args
+ 
+diff --git a/drivers/ufs/core/ufshcd.c b/drivers/ufs/core/ufshcd.c
+index 9ceb6d6d4..0102eb8ae 100644
+--- a/drivers/ufs/core/ufshcd.c
++++ b/drivers/ufs/core/ufshcd.c
+@@ -5286,6 +5286,13 @@ static int ufshcd_sdev_init(struct scsi_device *sdev)
+ 
+ 	hba = shost_priv(sdev->host);
+ 
++	if (hba->dev_info.wmanufacturerid == UFS_VENDOR_SAMSUNG &&
++	    hba->dev_info.model &&
++	    !strncmp(hba->dev_info.model, "KLUDG4UHDB-B2D1", 14)) {
++		sdev->no_vpd_size = 1;
++		dev_info(hba->dev, "hotdogb: Samsung KLUDG4UHDB-B2D1 full-page VPD enabled\n");
++	}
++
+ 	/* Mode sense(6) is not supported by UFS, so use Mode sense(10) */
+ 	sdev->use_10_for_ms = 1;
+ 
+@@ -7168,7 +7175,7 @@ static irqreturn_t ufshcd_sl_intr(struct ufs_hba *hba, u32 intr_status)
+  *  IRQ_HANDLED - If interrupt is valid
+  *  IRQ_NONE    - If invalid interrupt
+  */
+-static irqreturn_t ufshcd_threaded_intr(int irq, void *__hba)
++static irqreturn_t ufshcd_intr(int irq, void *__hba)
+ {
+ 	u32 last_intr_status, intr_status, enabled_intr_status = 0;
+ 	irqreturn_t retval = IRQ_NONE;
+@@ -7207,34 +7214,6 @@ static irqreturn_t ufshcd_threaded_intr(int irq, void *__hba)
+ 	return retval;
+ }
+ 
+-/**
+- * ufshcd_intr - Main interrupt service routine
+- * @irq: irq number
+- * @__hba: pointer to adapter instance
+- *
+- * Return:
+- *  IRQ_HANDLED     - If interrupt is valid
+- *  IRQ_WAKE_THREAD - If handling is moved to threaded handled
+- *  IRQ_NONE        - If invalid interrupt
+- */
+-static irqreturn_t ufshcd_intr(int irq, void *__hba)
+-{
+-	struct ufs_hba *hba = __hba;
+-	u32 intr_status, enabled_intr_status;
+-
+-	/* Move interrupt handling to thread when MCQ & ESI are not enabled */
+-	if (!hba->mcq_enabled || !hba->mcq_esi_enabled)
+-		return IRQ_WAKE_THREAD;
+-
+-	intr_status = ufshcd_readl(hba, REG_INTERRUPT_STATUS);
+-	enabled_intr_status = intr_status & ufshcd_readl(hba, REG_INTERRUPT_ENABLE);
+-
+-	ufshcd_writel(hba, intr_status, REG_INTERRUPT_STATUS);
+-
+-	/* Directly handle interrupts since MCQ ESI handlers does the hard job */
+-	return ufshcd_sl_intr(hba, enabled_intr_status);
+-}
+-
+ static int ufshcd_clear_tm_cmd(struct ufs_hba *hba, int tag)
+ {
+ 	int err = 0;
+@@ -10980,8 +10959,7 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
+ 	ufshcd_readl(hba, REG_INTERRUPT_ENABLE);
+ 
+ 	/* IRQ registration */
+-	err = devm_request_threaded_irq(dev, irq, ufshcd_intr, ufshcd_threaded_intr,
+-					IRQF_ONESHOT | IRQF_SHARED, UFSHCD, hba);
++	err = devm_request_irq(dev, irq, ufshcd_intr, IRQF_SHARED, UFSHCD, hba);
+ 	if (err) {
+ 		dev_err(hba->dev, "request irq failed\n");
+ 		goto out_disable;
+diff --git a/drivers/ufs/host/ufs-qcom.c b/drivers/ufs/host/ufs-qcom.c
+index 375fd24ba..0d3ae22cb 100644
+--- a/drivers/ufs/host/ufs-qcom.c
++++ b/drivers/ufs/host/ufs-qcom.c
+@@ -7,6 +7,7 @@
+ #include <linux/clk.h>
+ #include <linux/cleanup.h>
+ #include <linux/delay.h>
++#include <linux/dma-mapping.h>
+ #include <linux/devfreq.h>
+ #include <linux/gpio/consumer.h>
+ #include <linux/interconnect.h>
+@@ -1192,7 +1193,13 @@ static void ufs_qcom_set_host_params(struct ufs_hba *hba)
+ 	ufshcd_init_host_params(host_params);
+ 
+ 	/* This driver only supports symmetic gear setting i.e., hs_tx_gear == hs_rx_gear */
+-	host_params->hs_tx_gear = host_params->hs_rx_gear = ufs_qcom_get_hs_gear(hba);
++	if (of_device_is_compatible(hba->dev->of_node, "qcom,sm8150-ufshc")) {
++		host_params->hs_tx_gear = host_params->hs_rx_gear = UFS_HS_G3;
++		host->phy_gear = UFS_HS_G3;
++		dev_info(hba->dev, "SM8150 UFS capped to HS-G3 (avoids HS-G4 PA/DL error storm)\n");
++	} else {
++		host_params->hs_tx_gear = host_params->hs_rx_gear = ufs_qcom_get_hs_gear(hba);
++	}
+ }
+ 
+ static void ufs_qcom_set_host_caps(struct ufs_hba *hba)
+@@ -1205,12 +1212,19 @@ static void ufs_qcom_set_host_caps(struct ufs_hba *hba)
+ 
+ static void ufs_qcom_set_caps(struct ufs_hba *hba)
+ {
+-	hba->caps |= UFSHCD_CAP_CLK_GATING | UFSHCD_CAP_HIBERN8_WITH_CLK_GATING;
+-	hba->caps |= UFSHCD_CAP_CLK_SCALING | UFSHCD_CAP_WB_WITH_CLK_SCALING;
+-	hba->caps |= UFSHCD_CAP_AUTO_BKOPS_SUSPEND;
+-	hba->caps |= UFSHCD_CAP_WB_EN;
+-	hba->caps |= UFSHCD_CAP_AGGR_POWER_COLLAPSE;
+-	hba->caps |= UFSHCD_CAP_RPM_AUTOSUSPEND;
++	if (of_device_is_compatible(hba->dev->of_node, "qcom,sm8150-ufshc")) {
++		/* Keep SM8150 UFS active (no hibern8/clkgate/rpm autosuspend deadlocks) */
++		hba->caps |= UFSHCD_CAP_WB_EN;
++		hba->rpm_lvl = hba->spm_lvl = UFS_PM_LVL_0;
++		dev_info(hba->dev, "SM8150 UFS PM disabled (UFS_PM_LVL_0, no hibern8/clkgate)\n");
++	} else {
++		hba->caps |= UFSHCD_CAP_CLK_GATING | UFSHCD_CAP_HIBERN8_WITH_CLK_GATING;
++		hba->caps |= UFSHCD_CAP_CLK_SCALING | UFSHCD_CAP_WB_WITH_CLK_SCALING;
++		hba->caps |= UFSHCD_CAP_AUTO_BKOPS_SUSPEND;
++		hba->caps |= UFSHCD_CAP_WB_EN;
++		hba->caps |= UFSHCD_CAP_AGGR_POWER_COLLAPSE;
++		hba->caps |= UFSHCD_CAP_RPM_AUTOSUSPEND;
++	}
+ 
+ 	ufs_qcom_set_host_caps(hba);
+ }
+@@ -2332,7 +2346,20 @@ static u32 ufs_qcom_freq_to_gear_speed(struct ufs_hba *hba, unsigned long freq)
+  * The variant operations configure the necessary controller and PHY
+  * handshake during initialization.
+  */
++static int ufs_qcom_set_dma_mask(struct ufs_hba *hba)
++{
++	if (of_device_is_compatible(hba->dev->of_node, "qcom,sm8150-ufshc")) {
++		dev_info(hba->dev, "SM8150 UFS DMA mask constrained to 32-bit\n");
++		return dma_set_mask_and_coherent(hba->dev, DMA_BIT_MASK(32));
++	}
++	if (hba->capabilities & MASK_64_ADDRESSING_SUPPORT &&
++	    !dma_set_mask_and_coherent(hba->dev, DMA_BIT_MASK(64)))
++		return 0;
++	return dma_set_mask_and_coherent(hba->dev, DMA_BIT_MASK(32));
++}
++
+ static const struct ufs_hba_variant_ops ufs_hba_qcom_vops = {
++	.set_dma_mask		= ufs_qcom_set_dma_mask,
+ 	.name                   = "qcom",
+ 	.init                   = ufs_qcom_init,
+ 	.exit                   = ufs_qcom_exit,
