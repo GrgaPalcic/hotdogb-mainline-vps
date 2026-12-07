@@ -33,10 +33,6 @@
 	oplus,dtsi_no = <18865>;     /* 0x49b1 */
 	oplus,pcb_range = <0 55>;    /* 0x00 0x37 */
 
-	aliases {
-		display0 = &framebuffer0;
-	};
-
 	battery: battery {
 		compatible = "simple-battery";
 		device-chemistry = "lithium-ion-polymer";
@@ -71,23 +67,6 @@
 		};
 	};
 
-	chosen {
-		#address-cells = <2>;
-		#size-cells = <2>;
-		ranges;
-		stdout-path = "display0";
-
-		framebuffer0: framebuffer@9c000000 {
-			compatible = "simple-framebuffer";
-			reg = <0 0x9c000000 0 (1080 * 2400 * 4)>;
-			width = <1080>;
-			height = <2400>;
-			stride = <(1080 * 4)>;
-			format = "a8r8g8b8";
-			status = "okay";
-		};
-	};
-
 	memory@80000000 {
 		reg = <0 0x80000000 0 0x3bb00000>;
 	};
@@ -117,6 +96,14 @@
 		cdsp_sec_mem: cdsp-secure-region@a4c00000 {
 			reg = <0 0xa4c00000 0 0x3c00000>;
 			no-map;
+		};
+
+		/* 32-bit addressable CMA pool for Hexagon CDSP FastRPC (avoids >4 GiB IOVA faults) */
+		fastrpc_mem: fastrpc-mem {
+			compatible = "shared-dma-pool";
+			alloc-ranges = <0x0 0x00000000 0x0 0xffffffff>;
+			size = <0x0 0x01000000>;
+			reusable;
 		};
 
 		ramoops: ramoops@a9800000 {
@@ -730,12 +717,102 @@
 	};
 };
 
+/* SM8150-AC (Snapdragon 855+) 2.96 GHz Prime Core boost OPP */
+&cpu7_opp_table {
+	cpu7_opp21: opp-2956800000 {
+		opp-hz = /bits/ 64 <2956800000>;
+		opp-peak-kBps = <8368000 51609600>;
+	};
+};
+
+/* Adreno 640 GPU + GMU (loadable msm.ko render/compute node) */
+&gpu {
+	status = "okay";
+};
+
+&gmu {
+	status = "okay";
+};
+
+&gpu_zap_shader {
+	firmware-name = "qcom/sm8150/oneplus/hotdogb/a640_zap.mdt";
+};
+
+/* Qualcomm Venus VPU (SM8150 Iris1/5.4 H.264/HEVC/VP9 hardware encode/decode) */
+&soc {
+	venus: video-codec@aa00000 {
+		compatible = "qcom,sm8150-venus";
+		reg = <0 0x0aa00000 0 0x100000>;
+		interrupts = <GIC_SPI 174 IRQ_TYPE_LEVEL_HIGH>;
+		power-domains = <&videocc VENUS_GDSC>,
+				<&videocc VCODEC0_GDSC>,
+				<&rpmhpd SM8150_MMCX>;
+		power-domain-names = "venus", "vcodec0", "mmcx";
+		operating-points-v2 = <&venus_opp_table>;
+		clocks = <&videocc VIDEO_CC_MVSC_CORE_CLK>,
+			 <&videocc VIDEO_CC_IRIS_AHB_CLK>,
+			 <&gcc GCC_VIDEO_AXIC_CLK>,
+			 <&videocc VIDEO_CC_MVS0_CORE_CLK>,
+			 <&gcc GCC_VIDEO_AXI0_CLK>;
+		clock-names = "core", "iface", "bus",
+			      "vcodec0_core", "vcodec0_bus";
+		iommus = <&apps_smmu 0x2300 0x60>;
+		memory-region = <&venus_mem>;
+		interconnects = <&mmss_noc MASTER_VIDEO_P0 0 &mc_virt SLAVE_EBI_CH0 0>,
+				<&gem_noc MASTER_AMPSS_M0 0 &config_noc SLAVE_VENUS_CFG 0>;
+		interconnect-names = "video-mem", "cpu-cfg";
+		firmware-name = "qcom/sm8150/oneplus/hotdogb/venus.mdt";
+		status = "okay";
+
+		venus_opp_table: opp-table {
+			compatible = "operating-points-v2";
+
+			opp-200000000 {
+				opp-hz = /bits/ 64 <200000000>;
+				required-opps = <&rpmhpd_opp_low_svs>;
+			};
+
+			opp-240000000 {
+				opp-hz = /bits/ 64 <240000000>;
+				required-opps = <&rpmhpd_opp_low_svs>;
+			};
+
+			opp-338000000 {
+				opp-hz = /bits/ 64 <338000000>;
+				required-opps = <&rpmhpd_opp_svs>;
+			};
+
+			opp-365000000 {
+				opp-hz = /bits/ 64 <365000000>;
+				required-opps = <&rpmhpd_opp_svs_l1>;
+			};
+
+			opp-444000000 {
+				opp-hz = /bits/ 64 <444000000>;
+				required-opps = <&rpmhpd_opp_nom>;
+			};
+
+			opp-533000000 {
+				opp-hz = /bits/ 64 <533000000>;
+				required-opps = <&rpmhpd_opp_turbo>;
+			};
+		};
+	};
+};
+
 &remoteproc_adsp {
 	status = "disabled";
 };
 
 &remoteproc_cdsp {
-	status = "disabled";
+	status = "okay";
+	firmware-name = "qcom/sm8150/oneplus/hotdogb/cdsp.mdt";
+
+	glink-edge {
+		fastrpc {
+			memory-region = <&fastrpc_mem>;
+		};
+	};
 };
 
 &remoteproc_slpi {
@@ -756,11 +833,58 @@
 		drive-strength = <2>;
 		output-low;
 	};
+
+	native_te: native-te-state {
+		pins = "gpio8";
+		function = "mdp_vsync";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
 };
 
-/* Keep ABL's live MDSS/DSI display clocks untouched while simpledrm owns the 1080x2400 OLED */
+/* Native Qualcomm MDSS/DPU + MIPI DSI Samsung SOFEF03F 1080x2400 OLED (60/90 Hz, backlight, DPMS) */
 &dispcc {
-	status = "disabled";
+	status = "okay";
+};
+
+&mdss {
+	status = "okay";
+};
+
+&mdss_mdp {
+	status = "okay";
+};
+
+&mdss_dsi0_phy {
+	status = "okay";
+	vdds-supply = <&vdda_dsi_0_0p9>;
+};
+
+&mdss_dsi0 {
+	pinctrl-names = "default", "sleep";
+	pinctrl-0 = <&native_te>;
+	pinctrl-1 = <&native_te>;
+	vdda-supply = <&vreg_l3c_1p2>;
+	status = "okay";
+
+	panel@0 {
+		compatible = "samsung,sofef03f";
+		reg = <0>;
+		vddio-supply = <&vreg_l14a_1p8>;
+		reset-gpios = <&tlmm 6 GPIO_ACTIVE_HIGH>;
+		enable-gpios = <&tlmm 130 GPIO_ACTIVE_HIGH>;
+
+		port {
+			panel_in: endpoint {
+				remote-endpoint = <&mdss_dsi0_out>;
+			};
+		};
+	};
+};
+
+&mdss_dsi0_out {
+	remote-endpoint = <&panel_in>;
+	data-lanes = <0 1 2 3>;
 };
 
 &ufs_mem_hc {

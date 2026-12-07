@@ -179,9 +179,12 @@ if "ufs_qcom_set_dma_mask" not in s:
     print("Patched drivers/ufs/host/ufs-qcom.c (DMA32 + HS-G3 + UFS_PM_LVL_0) OK")
 PYEOF
 
-# Patch 3: Synaptics S3706A/B RMI4 touch IRQ backoff + HD1901 legacy 128-byte kmalloc DMA alignment (fixes Samsung KLUDG4UHDB-B2D1 UFS!)
+# Patch 3: Synaptics S3706A/B RMI4 touch IRQ backoff + HD1901 legacy 128-byte kmalloc DMA alignment + SM8150 Venus VPU + Native DSI/SOFEF03F panel
 patch -p1 < "$PATCH_DIR/0001-rmi4-irq-error-backoff.patch"
 patch -p1 < "$PATCH_DIR/0002-hotdogb-legacy-kmalloc-dma-alignment.patch"
+patch -p1 < "$PATCH_DIR/0003-media-venus-add-sm8150-support.patch"
+patch -p1 < "$PATCH_DIR/0004-drm-msm-dsi-hotdogb-dsc-and-noncontinuous-clock.patch"
+patch -p1 < "$PATCH_DIR/0005-drm-panel-samsung-sofef03f.patch"
 
 # Patch 4: Install our HD1901 (hotdogb) DTS
 cp "$PORT_DIR/dts/sm8150-oneplus-hotdogb.dts" arch/arm64/boot/dts/qcom/sm8150-oneplus-hotdogb.dts
@@ -209,11 +212,32 @@ CFG="$OUT_DIR/.config"
     --disable BTRFS_FS \
     --disable XFS_FS \
     --disable SOUND \
-    --disable MEDIA_SUPPORT \
+    --module MEDIA_SUPPORT \
+    --enable MEDIA_SUPPORT_FILTER \
+    --enable MEDIA_PLATFORM_SUPPORT \
+    --enable V4L_MEM2MEM_DRIVERS \
+    --enable VIDEO_DEV \
+    --module VIDEO_QCOM_VENUS \
+    --enable SM_VIDEOCC_8150 \
     --disable BT \
     --disable NFC \
-    --disable DRM_MSM \
-    --disable SM_DISPCC_8250 \
+    --module DRM_MSM \
+    --enable DRM_MSM_DPU \
+    --enable DRM_MSM_DSI \
+    --enable DRM_MSM_DSI_7NM_PHY \
+    --disable DRM_MSM_DP \
+    --disable DRM_MSM_HDMI \
+    --disable DRM_MSM_MDP4 \
+    --disable DRM_MSM_MDP5 \
+    --enable SM_GPUCC_8150 \
+    --enable QCOM_LLCC \
+    --enable NVMEM_QCOM_QFPROM \
+    --enable PM_DEVFREQ \
+    --enable DEVFREQ_GOV_SIMPLE_ONDEMAND \
+    --module SM_DISPCC_8250 \
+    --module REGULATOR_QCOM_REFGEN \
+    --enable BACKLIGHT_CLASS_DEVICE \
+    --module DRM_PANEL_SAMSUNG_SOFEF03F \
     --disable WLAN_VENDOR_INTEL \
     --disable WLAN_VENDOR_MARVELL \
     --disable WLAN_VENDOR_MEDIATEK \
@@ -245,7 +269,9 @@ CFG="$OUT_DIR/.config"
     --disable NET_VENDOR_MELLANOX \
     --disable NET_VENDOR_REALTEK \
     --disable NET_VENDOR_STMICRO \
-    --enable DRM_SIMPLEDRM \
+    --disable DRM_SIMPLEDRM \
+    --disable FB_SIMPLE \
+    --disable FB_EFI \
     --enable DRM_FBDEV_EMULATION \
     --enable FRAMEBUFFER_CONSOLE \
     --enable FONTS \
@@ -261,11 +287,18 @@ CFG="$OUT_DIR/.config"
     --enable BATTERY_BQ27XXX_I2C \
     --enable CHARGER_QCOM_SMB2 \
     --enable TYPEC \
+    --enable TYPEC_TCPM \
     --enable TYPEC_QCOM_PMIC \
     --enable TYPEC_MUX_FSA4480 \
+    --enable USB_ROLE_SWITCH \
+    --enable REGULATOR_QCOM_USB_VBUS \
+    --module TYPEC_DP_ALTMODE \
     --enable USB_DWC3 \
     --enable USB_DWC3_QCOM \
     --enable USB_DWC3_DUAL_ROLE \
+    --enable USB_XHCI_HCD \
+    --enable USB_XHCI_PLATFORM \
+    --enable USB_STORAGE \
     --enable USB_GADGET \
     --enable USB_CONFIGFS \
     --enable USB_CONFIGFS_NCM \

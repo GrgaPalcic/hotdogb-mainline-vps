@@ -60,10 +60,15 @@ while true; do
     if [ "$page" = "blank" ]; then
         if [ "$LAST_BLANK" -eq 0 ]; then
             printf '\033[H\033[2J\033[?25l' > "$TTY" 2>/dev/null || true
+            # True MIPI DSI DPMS power-off when native DPU/DSI fb0 supports blanking (drops idle to ~0.63 W!)
+            [ -w /sys/class/graphics/fb0/blank ] && echo 1 > /sys/class/graphics/fb0/blank 2>/dev/null || true
             LAST_BLANK=1
         fi
         wait_or_change "blank" 5
         continue
+    fi
+    if [ "$LAST_BLANK" -eq 1 ]; then
+        [ -w /sys/class/graphics/fb0/blank ] && echo 0 > /sys/class/graphics/fb0/blank 2>/dev/null || true
     fi
     LAST_BLANK=0
 

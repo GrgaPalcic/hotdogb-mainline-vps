@@ -31,11 +31,24 @@ case "${1:-help}" in
     sed -i "s|^CUSTOM_SCRIPT=.*|CUSTOM_SCRIPT=\"$val\"|" "$CONF"
     echo "Updated CUSTOM_SCRIPT=\"$val\""
     ;;
+  brightness)
+    val="${2:-160}"
+    BL=$(ls -d /sys/class/backlight/* 2>/dev/null | head -n 1 || true)
+    if [ -n "$BL" ] && [ -w "$BL/brightness" ]; then
+      echo "$val" > "$BL/brightness"
+      echo "Hardware backlight -> $(cat "$BL/brightness") / $(cat "$BL/max_brightness")"
+    else
+      echo "No hardware backlight device found" >&2
+      exit 1
+    fi
+    ;;
   status)
     echo "Active page: $(cat "$PAGE" 2>/dev/null || echo 0)"
+    BL=$(ls -d /sys/class/backlight/* 2>/dev/null | head -n 1 || true)
+    [ -n "$BL" ] && echo "Backlight: $(cat "$BL/brightness" 2>/dev/null)/$(cat "$BL/max_brightness" 2>/dev/null)"
     cat "$CONF"
     ;;
   *)
-    echo "Usage: hotdogb-dash {page 0..3 | sleep | wake | timeout <sec|0> | refresh <sec> | title <text> | custom <script|''> | status}"
+    echo "Usage: hotdogb-dash {page 0..3 | sleep | wake | brightness <0..1023> | timeout <sec|0> | refresh <sec> | title <text> | custom <script|''> | status}"
     ;;
 esac

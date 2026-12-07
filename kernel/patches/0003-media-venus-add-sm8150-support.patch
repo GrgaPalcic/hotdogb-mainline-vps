@@ -1,0 +1,103 @@
+diff --git a/drivers/media/platform/qcom/venus/core.c b/drivers/media/platform/qcom/venus/core.c
+index 7e639760c..fb48c068b 100644
+--- a/drivers/media/platform/qcom/venus/core.c
++++ b/drivers/media/platform/qcom/venus/core.c
+@@ -495,6 +495,9 @@ static int venus_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		goto err_of_depopulate;
+ 
++	if (IS_IRIS1(core))
++		pm_runtime_forbid(dev);
++
+ 	ret = pm_runtime_put_sync(dev);
+ 	if (ret) {
+ 		pm_runtime_get_noresume(dev);
+@@ -1119,6 +1122,51 @@ static const struct venus_resources qcm2290_res = {
+ 	.min_fw = &min_fw,
+ };
+ 
++static const struct freq_tbl sm8150_freq_table[] = {
++	{ 0, 533000000 },
++	{ 0, 444000000 },
++	{ 0, 365000000 },
++	{ 0, 338000000 },
++	{ 0, 240000000 },
++	{ 0, 200000000 },
++};
++
++static const struct hfi_ubwc_config sm8150_ubwc_config = {
++	0, 0, {1, 1, 1, 0, 0, 0}, 8, 32, 15, 0, 0, {0, 0}
++};
++
++static const struct venus_resources sm8150_res = {
++	.freq_tbl = sm8150_freq_table,
++	.freq_tbl_size = ARRAY_SIZE(sm8150_freq_table),
++	.bw_tbl_enc = sm8250_bw_table_enc,
++	.bw_tbl_enc_size = ARRAY_SIZE(sm8250_bw_table_enc),
++	.bw_tbl_dec = sm8250_bw_table_dec,
++	.bw_tbl_dec_size = ARRAY_SIZE(sm8250_bw_table_dec),
++	.ubwc_conf = &sm8150_ubwc_config,
++	.clks = { "core", "iface", "bus" },
++	.clks_num = 3,
++	.vcodec0_clks = { "vcodec0_core", "vcodec0_bus" },
++	.vcodec_clks_num = 2,
++	.vcodec_pmdomains = (const char *[]) { "venus", "vcodec0" },
++	.vcodec_pmdomains_num = 2,
++	.opp_pmdomain = (const char *[]) { "mmcx" },
++	.vcodec_num = 1,
++	.max_load = 3110400,	/* 4096x2160@90 */
++	.hfi_version = HFI_VERSION_4XX,
++	.vpu_version = VPU_VERSION_IRIS1,
++	.vmem_id = VIDC_RESOURCE_NONE,
++	.vmem_size = 0,
++	.vmem_addr = 0,
++	.dma_mask = 0xe0000000 - 1,
++	.cp_start = 0,
++	.cp_size = 0x70800000,
++	.cp_nonpixel_start = 0x1000000,
++	.cp_nonpixel_size = 0x24800000,
++	.fwname = "qcom/venus-5.4/venus.mdt",
++	.dec_nodename = "video-decoder",
++	.enc_nodename = "video-encoder",
++};
++
+ static const struct of_device_id venus_dt_match[] = {
+ 	{ .compatible = "qcom,msm8916-venus", .data = &msm8916_res, },
+ 	{ .compatible = "qcom,msm8996-venus", .data = &msm8996_res, },
+@@ -1129,6 +1177,7 @@ static const struct of_device_id venus_dt_match[] = {
+ 	{ .compatible = "qcom,sdm660-venus", .data = &sdm660_res, },
+ 	{ .compatible = "qcom,sdm845-venus", .data = &sdm845_res, },
+ 	{ .compatible = "qcom,sdm845-venus-v2", .data = &sdm845_res_v2, },
++	{ .compatible = "qcom,sm8150-venus", .data = &sm8150_res, },
+ 	{ .compatible = "qcom,sm8250-venus", .data = &sm8250_res, },
+ 	{ }
+ };
+diff --git a/drivers/media/platform/qcom/venus/hfi_msgs.c b/drivers/media/platform/qcom/venus/hfi_msgs.c
+index 47b99d5b5..0b093c883 100644
+--- a/drivers/media/platform/qcom/venus/hfi_msgs.c
++++ b/drivers/media/platform/qcom/venus/hfi_msgs.c
+@@ -316,6 +316,11 @@ sys_get_prop_image_version(struct venus_core *core,
+ 	if (ret)
+ 		goto done;
+ 
++	ret = sscanf(img_ver, "14:VIDEO.IR.%u.%u-%u",
++		     &core->venus_ver.major, &core->venus_ver.minor, &core->venus_ver.rev);
++	if (ret)
++		goto done;
++
+ 	ret = sscanf(img_ver, "14:VIDEO.VE.%u.%u-%u",
+ 		     &core->venus_ver.major, &core->venus_ver.minor, &core->venus_ver.rev);
+ 	if (ret)
+diff --git a/drivers/media/platform/qcom/venus/pm_helpers.c b/drivers/media/platform/qcom/venus/pm_helpers.c
+index f0269524a..fe8b86cad 100644
+--- a/drivers/media/platform/qcom/venus/pm_helpers.c
++++ b/drivers/media/platform/qcom/venus/pm_helpers.c
+@@ -59,7 +59,7 @@ static int core_clks_enable(struct venus_core *core)
+ 	}
+ 
+ 	for (i = 0; i < res->clks_num; i++) {
+-		if (IS_V6(core) || (IS_V4(core) && is_lite(core))) {
++		if (IS_V6(core) || (IS_V4(core) && is_lite(core)) || IS_IRIS1(core)) {
+ 			ret = clk_set_rate(core->clks[i], freq);
+ 			if (ret)
+ 				goto err;

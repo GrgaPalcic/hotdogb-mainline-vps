@@ -154,7 +154,7 @@ echo "=== [2/3] Packing initramfs-vps.cpio.gz ==="
 (cd "$ROOTFS" && find . -print0 | cpio --null -ov --format=newc 2>/dev/null | gzip -9) > "$WORK_DIR/initramfs-vps.cpio.gz"
 
 echo "=== [3/3] Packing 96 MiB AVB-verified boot-hotdogb-7.0-vps-avb.img ==="
-CMDLINE="clk_ignore_unused pd_ignore_unused regulator_ignore_unused cpuidle.off=1 no_console_suspend panic=3 iommu.passthrough=0 arm-smmu.disable_bypass=0 console=tty0 fbcon=map:0 fbcon=font:TER16x32 consoleblank=0 loglevel=4"
+CMDLINE="clk_ignore_unused pd_ignore_unused regulator_ignore_unused no_console_suspend panic=3 iommu.passthrough=0 arm-smmu.disable_bypass=0 console=tty0 fbcon=map:0 fbcon=font:TER16x32 consoleblank=0 loglevel=4"
 echo "Cmdline (${#CMDLINE} bytes): $CMDLINE"
 
 RAW_IMG="$WORK_DIR/boot-hotdogb-7.0-vps-raw.img"

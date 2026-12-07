@@ -7,7 +7,7 @@
 
 Turn a **OnePlus 7T (`HD1901` / `hotdogb`, Qualcomm Snapdragon 855+ SM8150-AC, 8 cores / 8 GB RAM / 128 GB UFS 3.0)** into a **standalone, bare-metal Mainline Linux 7.0.0 VPS** that boots directly from OnePlus ABL — no Android, no Termux/chroot, no EDK II/GRUB, and no PC tether required.
 
-Built as a ~3–5 W fanless ARM64 home server with a **built-in battery UPS**, **24/7 hardware charge-limit protection (50–60% + 45 °C cutoff)**, **native Docker 27.3.1**, **5 GHz Wi-Fi**, **automated Dual-Linux Slot A/B watchdog rollback**, and a **dynamic 1080×2400 OLED touch status screen** with automatic burn-in sleep.
+Built as a **0.63 W idle** fanless ARM64 home server with a **built-in battery UPS**, **24/7 hardware charge-limit protection (50–60% + 45 °C cutoff)**, **native Docker 27.3.1**, **Adreno 640 Vulkan 1.3 GPU**, **Hexagon 690 CDSP**, **780 Mbps 5 GHz Wi-Fi**, **hands-free Dual-Linux Slot A/B watchdog rollback**, and a **native 90 Hz 1080×2400 OLED touch status screen** with hardware backlight dimming and true MIPI DSI DPMS sleep.
 
 ---
 
@@ -16,14 +16,18 @@ Built as a ~3–5 W fanless ARM64 home server with a **built-in battery UPS**, *
 | Subsystem | Status | Verified Live Details |
 | :--- | :---: | :--- |
 | **Direct ABL Boot** | ✅ | Boots straight from OnePlus ABL into `Linux 7.0.0-hotdogb-vps+` (header v2, AVB, filtered HD1901 DTBO) |
-| **8× Kryo 485 CPU (`schedutil`)** | ✅ | 4× A55 (1.79 GHz) + 3× A76 (2.42 GHz) + 1× Prime A76 (2.84 GHz); ARMv8.2 `asimd`, `fphp`, `asimddp` (INT8 dot-prod), `aes`, `sha2` |
+| **8× Kryo 485 CPU (`schedutil`)** | ✅ | 4× A55 (1.79 GHz) + 3× A76 (2.42 GHz) + 1× Prime A76 (**2.96 GHz SM8150-AC boost**, 0 voltage errors) + `hotdogb-thermal-cap` 4-tier TSENS/battery daemon |
+| **PSCI CPU Idle & Idle Power** | ✅ | `WFI` + `cpu-sleep-0-0` active across all 3 clusters; **0.63 W** whole-system idle draw (DPMS off, 5 GHz Wi-Fi + Docker + USB active) |
+| **Adreno 640 GPU (`msm` + Turnip)** | ✅ | `/dev/dri/renderD128` + GMU v2.0.261 (`257..675 MHz` devfreq), Mesa **Turnip Vulkan 1.3** compute verified live (**92.5 GFLOPS** FP32 FMA, 0 SMMU faults) |
+| **Hexagon 690 CDSP (`fastrpc`)** | ✅ | `remoteproc1` (`cdsp.mdt` + 16 MiB `<4 GiB` `fastrpc_mem` + 8 IOMMU CBs), `/dev/fastrpc-cdsp` verified live (`FASTRPC_IOCTL_INIT_ATTACH -> OK`, 0 faults) |
 | **8 GB RAM + 128 GB UFS 3.0** | ✅ | 7.4 GiB usable RAM; **95.7 GB ext4** on `PARTNAME=userdata` (**177 MB/s** fsync writes, `UFS_HS_G3` + `UFS_PM_LVL_0`, 0 errors) |
-| **USB-C NCM Ethernet + ACM Serial** | ✅ | Native Windows 11 / Linux composite IAD (`1d6b:0104`): `172.16.42.1/24` (426 Mbps, `<1 ms` ping, auto-DHCP) + `ttyGS0` rescue shell |
-| **WCN3990 Wi-Fi (2.4 & 5 GHz)** | ✅ | `rmtfs` + `tqftpserv` + `qcom_q6v5_mss` + `ath10k_snoc` using the device's own packed `board-2.bin` (`wlan0`) |
+| **Native 90 Hz OLED + S3706A Touch** | ✅ | Qualcomm MDSS/DPU (`0x50000001`) + MIPI DSI `samsung,sofef03f` (**1080×2400 @ 90 Hz**, `underrun=0`), LP hardware backlight (`0..1023`), true DPMS power-off, Synaptics `S3706A` touch |
+| **USB-C PD 3.0 Dual-Role + NCM/ACM** | ✅ | `pm8150b_typec` (`port0`: `dual`, PD 3.0), `fsa4480`, `xhci-hcd`, `r8152` GbE driver ready; composite NCM `172.16.42.1/24` + `ttyGS0` rescue shell |
+| **WCN3990 Wi-Fi (2.4 & 5 GHz)** | ✅ | `rmtfs` + `tqftpserv` + `qcom_q6v5_mss` + `ath10k_snoc` with device's own packed `board-2.bin` (`wlan0`, **780 Mbps 80 MHz 5 GHz** verified live) |
 | **Native Docker + Firewall + VPN** | ✅ | **Docker 27.3.1** + Compose (`overlay2`, `cgroupfs v2`, `nft_compat`), `nftables` (`inet vps_filter`), WireGuard & Tailscale |
 | **24/7 Battery Charge Guard** | ✅ | `bq27411-0` fuel gauge + `pm8150b-charger` SMB5 live hardware charge-cutoff (**50–60%** cap + **45 °C** cutoff without dropping USB) |
-| **1080×2400 OLED + S3706A Touch** | ✅ | `simpledrm` (`&dispcc` disabled) + Synaptics `S3706A` (`event2`) + Power/Vol keys; dynamic `hotdogb-dash` CLI + auto OLED sleep & tap-to-wake |
-| **Dual-Linux Slot A/B Rollback** | ✅ | `qbootctl` + `panic=3` + Qualcomm hardware `/dev/watchdog` (`17c10000.watchdog`) + `hotdogb-ab-deploy.sh` |
+| **Dual-Linux Slot A/B Rollback** | ✅ | Stress-tested hands-free (`panic=3` crash loop on Slot `_b` -> ABL marked `_b` unbootable & auto-recovered to Golden Slot `_a` in ~65s, 0 button presses) |
+| **Qualcomm Venus VPU (`#3`)** | 🧪 | SM8150 Iris1 (`VIDEO.IR.1.2`, hw `5.10.2f`) boots & registers `/dev/video0` (4K dec) + `/dev/video1` (4K enc); frame-completion ETB blocker tracked in Issue `#3` |
 
 ---
 
@@ -74,11 +78,12 @@ hotdogb-wifi-setup "<YOUR_SSID>" "<YOUR_PASSWORD>"
 ip -4 addr show wlan0
 ```
 
-### Dynamic 1080×2400 OLED Dashboard & Auto-Sleep (`hotdogb-dash`)
-The dashboard hot-reloads `/etc/hotdogb-dash.conf` live without restarts. Pure black (`0x000000`) turns off every AMOLED pixel for zero burn-in:
+### Dynamic 90 Hz 1080×2400 OLED Dashboard, Hardware Dimming & True DPMS (`hotdogb-dash`)
+The dashboard hot-reloads `/etc/hotdogb-dash.conf` live without restarts and uses true MIPI DSI DPMS power-off (`/sys/class/graphics/fb0/blank`) on sleep to drop idle power draw to **0.63 W**:
 ```sh
 hotdogb-dash page 1              # 0:Overview  1:Docker  2:Network  3:Power/A-B
-hotdogb-dash sleep               # Sleep OLED immediately (any tap or Power/Vol wakes it)
+hotdogb-dash brightness 160      # Set hardware OLED backlight (0..1023)
+hotdogb-dash sleep               # True DSI DPMS sleep (~0.63 W); tap or Power/Vol wakes
 hotdogb-dash wake 0              # Wake OLED to page 0
 hotdogb-dash timeout 120         # Set auto OLED sleep timeout in seconds (0 = always on)
 hotdogb-dash title "Homelab-7T"  # Update dashboard header live
@@ -136,10 +141,13 @@ See [docs/MAINLINE-VPS-GUIDE.md](docs/MAINLINE-VPS-GUIDE.md) for the complete en
 ├── dts/
 │   └── sm8150-oneplus-hotdogb.dts    # Mainline Linux 7.0.0 HD1901 device tree
 ├── kernel/
-│   ├── config-hotdogb-base.aarch64   # Base SM8150 ARM64 kernel config
+│   ├── config-hotdogb-base.aarch64                         # Base SM8150 ARM64 kernel config
 │   └── patches/
-│       ├── 0001-rmi4-irq-error-backoff.patch
-│       └── 0002-hotdogb-legacy-kmalloc-dma-alignment.patch
+│       ├── 0001-rmi4-irq-error-backoff.patch               # Synaptics S3706A touch IRQ storm backoff
+│       ├── 0002-hotdogb-legacy-kmalloc-dma-alignment.patch # 128-byte kmalloc DMA alignment (UFS stability)
+│       ├── 0003-media-venus-add-sm8150-support.patch       # SM8150 Iris1 Venus VPU bring-up (WIP, Issue #3)
+│       ├── 0004-drm-msm-dsi-hotdogb-dsc-and-noncontinuous-clock.patch # DSC all-slices-in-pkt + clear ABL continuous-clock
+│       └── 0005-drm-panel-samsung-sofef03f.patch           # Samsung SOFEF03F 60/90 Hz OLED + LP backlight + DPMS
 ├── scripts/
 │   ├── build-kernel-7.0.sh           # Auto-clones Nura SM8150 kernel, applies patches & builds Image/modules
 │   ├── build-filtered-dtbo.py        # Stock HD1901 DTBO filter (drops fragment@46/59/60, 4096-aligned, AVB)
@@ -150,9 +158,10 @@ See [docs/MAINLINE-VPS-GUIDE.md](docs/MAINLINE-VPS-GUIDE.md) for the complete en
 │   └── fix-win11-adb-guid.ps1        # Windows 11 LineageOS USB ADB GUID helper
 ├── rootfs-overlay/usr/local/bin/
 │   ├── hotdogb-charge-guard.sh       # 24/7 50–60% + 45 °C battery protection daemon
-│   ├── hotdogb-stats-screen.sh       # Dynamic 1080×2400 OLED VPS stats dashboard
+│   ├── hotdogb-thermal-cap.sh        # 4-tier TSENS CPU + battery thermal frequency cap daemon
+│   ├── hotdogb-stats-screen.sh       # Dynamic 90 Hz 1080×2400 OLED VPS stats dashboard + true DPMS sleep
 │   ├── hotdogb-touch-ctrl.py         # Synaptics S3706A touch + Vol/Power + OLED auto-sleep controller
-│   ├── hotdogb-dash                  # Live dashboard runtime CLI
+│   ├── hotdogb-dash                  # Live dashboard & hardware backlight runtime CLI
 │   └── hotdogb-prepare-board.py      # Packs device bdwlan.* BDFs into ath10k board-2.bin
 └── docs/
     └── MAINLINE-VPS-GUIDE.md         # Full bring-up engineering log & hardware contracts

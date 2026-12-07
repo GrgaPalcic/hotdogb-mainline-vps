@@ -1,0 +1,444 @@
+diff --git a/drivers/gpu/drm/panel/Kconfig b/drivers/gpu/drm/panel/Kconfig
+index 5a582ecc2..5b3ab04be 100644
+--- a/drivers/gpu/drm/panel/Kconfig
++++ b/drivers/gpu/drm/panel/Kconfig
+@@ -928,6 +928,17 @@ config DRM_PANEL_SAMSUNG_S6E8AA5X01_AMS561RA01
+ 	  ~5.6 inch AMOLED display, and the controller is driven by the MIPI
+ 	  DSI protocol with 4 lanes.
+ 
++config DRM_PANEL_SAMSUNG_SOFEF03F
++	tristate "Samsung SOFEF03F OnePlus 7T DSI CMD DSC panel"
++	depends on OF
++	depends on DRM_MIPI_DSI
++	depends on BACKLIGHT_CLASS_DEVICE
++	select DRM_DISPLAY_DSC_HELPER
++	help
++	  Say Y or M here if you want to enable support for the Samsung
++	  SOFEF03F 1080x2400 AMOLED DSC command-mode panel found on the
++	  OnePlus 7T (HD1901 / hotdogb).
++
+ config DRM_PANEL_SAMSUNG_SOFEF00
+ 	tristate "Samsung SOFEF00 DSI panel controller"
+ 	depends on OF
+diff --git a/drivers/gpu/drm/panel/Makefile b/drivers/gpu/drm/panel/Makefile
+index e96f089f7..ee6eeeca5 100644
+--- a/drivers/gpu/drm/panel/Makefile
++++ b/drivers/gpu/drm/panel/Makefile
+@@ -95,6 +95,7 @@ obj-$(CONFIG_DRM_PANEL_SAMSUNG_S6E88A0_AMS452EF01) += panel-samsung-s6e88a0-ams4
+ obj-$(CONFIG_DRM_PANEL_SAMSUNG_S6E8AA0) += panel-samsung-s6e8aa0.o
+ obj-$(CONFIG_DRM_PANEL_SAMSUNG_S6E8AA5X01_AMS561RA01) += panel-samsung-s6e8aa5x01-ams561ra01.o
+ obj-$(CONFIG_DRM_PANEL_SAMSUNG_SOFEF00) += panel-samsung-sofef00.o
++obj-$(CONFIG_DRM_PANEL_SAMSUNG_SOFEF03F) += panel-samsung-sofef03f.o
+ obj-$(CONFIG_DRM_PANEL_SEIKO_43WVF1G) += panel-seiko-43wvf1g.o
+ obj-$(CONFIG_DRM_PANEL_SHARP_LQ079L1SX01) += panel-sharp-lq079l1sx01.o
+ obj-$(CONFIG_DRM_PANEL_SHARP_LQ101R1SX01) += panel-sharp-lq101r1sx01.o
+diff --git a/drivers/gpu/drm/panel/panel-samsung-sofef03f.c b/drivers/gpu/drm/panel/panel-samsung-sofef03f.c
+new file mode 100644
+index 000000000..785c7c14b
+--- /dev/null
++++ b/drivers/gpu/drm/panel/panel-samsung-sofef03f.c
+@@ -0,0 +1,404 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Copyright (c) 2020 Casey Connolly <casey.connolly@linaro.org>
++ * SOFEF03F adaptation from OnePlus hotdogb vendor 60 Hz command table.
++ * Based on SOFEF00 driver generated from vendor device tree:
++ * Copyright (c) 2020, The Linux Foundation. All rights reserved.
++ */
++
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/regulator/consumer.h>
++#include <linux/backlight.h>
++
++#include <video/mipi_display.h>
++
++#include <drm/drm_mipi_dsi.h>
++#include <drm/drm_modes.h>
++#include <drm/drm_panel.h>
++#include <drm/display/drm_dsc.h>
++#include <drm/drm_probe_helper.h>
++
++/* The vendor table explicitly uses type 0x39 even for two-byte writes. */
++static void sofef03f_dcs_write_multi(struct mipi_dsi_multi_context *ctx,
++                                    const u8 *data, size_t len)
++{
++ struct mipi_dsi_device *dsi = ctx->dsi;
++ struct mipi_dsi_msg msg = {
++  .channel = dsi->channel,
++  .type = len == 1 ? MIPI_DSI_DCS_SHORT_WRITE : MIPI_DSI_DCS_LONG_WRITE,
++  .flags = (dsi->mode_flags & MIPI_DSI_MODE_LPM) ? MIPI_DSI_MSG_USE_LPM : 0,
++  .tx_buf = data, .tx_len = len,
++ };
++ ssize_t ret;
++ if (ctx->accum_err) return;
++ ret = dsi->host->ops->transfer(dsi->host, &msg);
++ if (ret < 0) {
++  dev_err(&dsi->dev, "vendor DCS %02x failed: %zd\n", data[0], ret);
++  ctx->accum_err = ret;
++ }
++}
++#define sofef03f_dcs_seq_multi(ctx, seq...) do { \
++ static const u8 data[] = { seq }; \
++ sofef03f_dcs_write_multi(ctx, data, ARRAY_SIZE(data)); \
++} while (0)
++
++static bool vendor_link_rate = true;
++static bool mode_90hz;
++module_param(mode_90hz, bool, 0444);
++MODULE_PARM_DESC(mode_90hz, "Enable native 90 Hz refresh mode (HD1901 stock timing@1, 0x60=0x10)");
++module_param(vendor_link_rate, bool, 0444);
++MODULE_PARM_DESC(vendor_link_rate, "Diagnostic command-mode transfer budget near vendor 1.1 Gbps");
++
++static bool uncompressed;
++module_param(uncompressed, bool, 0444);
++MODULE_PARM_DESC(uncompressed, "Diagnostic RGB888 scanout without DSC");
++
++struct sofef03f_panel {
++	struct drm_panel panel;
++	struct mipi_dsi_device *dsi;
++	struct regulator_bulk_data *supplies;
++	struct gpio_desc *reset_gpio;
++	struct gpio_desc *enable_gpio;
++	struct drm_dsc_config dsc;
++};
++
++static const struct regulator_bulk_data sofef03f_supplies[] = {
++	{ .supply = "vddio" },
++};
++
++static inline
++struct sofef03f_panel *to_sofef03f_panel(struct drm_panel *panel)
++{
++	return container_of(panel, struct sofef03f_panel, panel);
++}
++
++#define sofef03f_test_key_on_lvl2(ctx) \
++	sofef03f_dcs_seq_multi(ctx, 0xf0, 0x5a, 0x5a)
++#define sofef03f_test_key_off_lvl2(ctx) \
++	sofef03f_dcs_seq_multi(ctx, 0xf0, 0xa5, 0xa5)
++
++static void sofef03f_panel_reset(struct sofef03f_panel *ctx)
++{
++ gpiod_set_value_cansleep(ctx->enable_gpio, 1);
++ msleep(20);
++ gpiod_set_value_cansleep(ctx->reset_gpio, 1);
++ msleep(10);
++ gpiod_set_value_cansleep(ctx->reset_gpio, 0);
++ usleep_range(1000, 2000);
++ gpiod_set_value_cansleep(ctx->reset_gpio, 1);
++ msleep(10);
++}
++
++static int sofef03f_panel_on(struct sofef03f_panel *ctx)
++{
++ struct mipi_dsi_device *dsi = ctx->dsi;
++ struct mipi_dsi_multi_context dsi_ctx = { .dsi = dsi };
++ dsi->mode_flags |= MIPI_DSI_MODE_LPM;
++ if (uncompressed) {
++  sofef03f_dcs_seq_multi(&dsi_ctx, 0x9d, 0x00);
++ } else {
++  sofef03f_dcs_seq_multi(&dsi_ctx, 0x9d, 0x01);
++ }
++ if (!uncompressed)
++  sofef03f_dcs_seq_multi(&dsi_ctx, 0x9e, 0x11, 0x00, 0x00, 0x89, 0x30, 0x80, 0x09, 0x60, 0x04, 0x38, 0x00, 0x1e, 0x02, 0x1c, 0x02, 0x1c, 0x02, 0x00, 0x02, 0x0e, 0x00, 0x20, 0x02, 0xe3, 0x00, 0x07, 0x00, 0x0c, 0x03, 0x50, 0x03, 0x64, 0x18, 0x00, 0x10, 0xf0, 0x03, 0x0c, 0x20, 0x00, 0x06, 0x0b, 0x0b, 0x33, 0x0e, 0x1c, 0x2a, 0x38, 0x46, 0x54, 0x62, 0x69, 0x70, 0x77, 0x79, 0x7b, 0x7d, 0x7e, 0x01, 0x02, 0x01, 0x00, 0x09, 0x40, 0x09, 0xbe, 0x19, 0xfc, 0x19, 0xfa, 0x19, 0xf8, 0x1a, 0x38, 0x1a, 0x78, 0x1a, 0xb6, 0x2a, 0xf6, 0x2b, 0x34, 0x2b, 0x74, 0x3b, 0x74, 0x6b, 0xf4, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00);
++ sofef03f_dcs_seq_multi(&dsi_ctx, 0x11);
++ mipi_dsi_msleep(&dsi_ctx, 10);
++ sofef03f_dcs_seq_multi(&dsi_ctx, 0xf0, 0x5a, 0x5a);
++ sofef03f_dcs_seq_multi(&dsi_ctx, 0x35, 0x00);
++ sofef03f_dcs_seq_multi(&dsi_ctx, 0xf0, 0xa5, 0xa5);
++ sofef03f_dcs_seq_multi(&dsi_ctx, 0x2a, 0x00, 0x00, 0x04, 0x37);
++ sofef03f_dcs_seq_multi(&dsi_ctx, 0x2b, 0x00, 0x00, 0x09, 0x5f);
++ sofef03f_dcs_seq_multi(&dsi_ctx, 0xf0, 0x5a, 0x5a);
++ sofef03f_dcs_seq_multi(&dsi_ctx, 0xb0, 0x05);
++ sofef03f_dcs_seq_multi(&dsi_ctx, 0xb7, 0x13);
++ sofef03f_dcs_seq_multi(&dsi_ctx, 0xf0, 0xa5, 0xa5);
++ sofef03f_dcs_seq_multi(&dsi_ctx, 0xf0, 0x5a, 0x5a);
++ sofef03f_dcs_seq_multi(&dsi_ctx, 0xb0, 0x01);
++ sofef03f_dcs_seq_multi(&dsi_ctx, 0xb7, 0x53);
++ sofef03f_dcs_seq_multi(&dsi_ctx, 0xf0, 0xa5, 0xa5);
++ sofef03f_dcs_seq_multi(&dsi_ctx, 0xf0, 0x5a, 0x5a);
++ sofef03f_dcs_seq_multi(&dsi_ctx, 0xb0, 0x06);
++ sofef03f_dcs_seq_multi(&dsi_ctx, 0xb7, 0x01);
++ sofef03f_dcs_seq_multi(&dsi_ctx, 0xf0, 0xa5, 0xa5);
++ sofef03f_dcs_seq_multi(&dsi_ctx, 0xf0, 0x5a, 0x5a);
++ sofef03f_dcs_seq_multi(&dsi_ctx, 0xdf, 0x83);
++ sofef03f_dcs_seq_multi(&dsi_ctx, 0xf0, 0xa5, 0xa5);
++ sofef03f_dcs_seq_multi(&dsi_ctx, 0xf0, 0x5a, 0x5a);
++ sofef03f_dcs_seq_multi(&dsi_ctx, 0xb0, 0x0a);
++ sofef03f_dcs_seq_multi(&dsi_ctx, 0xd5, 0x05);
++ sofef03f_dcs_seq_multi(&dsi_ctx, 0xf0, 0xa5, 0xa5);
++ sofef03f_dcs_seq_multi(&dsi_ctx, 0xf0, 0x5a, 0x5a);
++ sofef03f_dcs_seq_multi(&dsi_ctx, 0xb0, 0x02);
++ sofef03f_dcs_seq_multi(&dsi_ctx, 0xec, 0x00, 0xc2, 0xc2, 0x42);
++ sofef03f_dcs_seq_multi(&dsi_ctx, 0xb0, 0x0d);
++ sofef03f_dcs_seq_multi(&dsi_ctx, 0xec, 0x19);
++ sofef03f_dcs_seq_multi(&dsi_ctx, 0xf0, 0xa5, 0xa5);
++ sofef03f_dcs_seq_multi(&dsi_ctx, 0xfc, 0x5a, 0x5a);
++ sofef03f_dcs_seq_multi(&dsi_ctx, 0xb0, 0x01);
++ sofef03f_dcs_seq_multi(&dsi_ctx, 0xe4, 0xa6, 0xc3, 0x42);
++ sofef03f_dcs_seq_multi(&dsi_ctx, 0xe9, 0x11, 0x75, 0xa6, 0xc3, 0x42, 0x96, 0x2f, 0x58, 0x96, 0x2f, 0x58, 0x00, 0x32, 0x32);
++ sofef03f_dcs_seq_multi(&dsi_ctx, 0xfc, 0xa5, 0xa5);
++ sofef03f_dcs_seq_multi(&dsi_ctx, 0x53, 0x20);
++ sofef03f_dcs_seq_multi(&dsi_ctx, 0xf0, 0x5a, 0x5a);
++ if (mode_90hz)
++  sofef03f_dcs_seq_multi(&dsi_ctx, 0x60, 0x10);
++ else
++  sofef03f_dcs_seq_multi(&dsi_ctx, 0x60, 0x00);
++ sofef03f_dcs_seq_multi(&dsi_ctx, 0xf0, 0xa5, 0xa5);
++ mipi_dsi_msleep(&dsi_ctx, 60);
++ return dsi_ctx.accum_err;
++}
++
++static int sofef03f_enable(struct drm_panel *panel)
++{
++	struct sofef03f_panel *ctx = to_sofef03f_panel(panel);
++	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
++
++	mipi_dsi_dcs_set_display_on_multi(&dsi_ctx);
++
++	return dsi_ctx.accum_err;
++}
++
++static int sofef03f_panel_off(struct sofef03f_panel *ctx)
++{
++	struct mipi_dsi_device *dsi = ctx->dsi;
++	struct mipi_dsi_multi_context dsi_ctx = { .dsi = dsi };
++
++	mipi_dsi_dcs_set_display_off_multi(&dsi_ctx);
++	mipi_dsi_msleep(&dsi_ctx, 40);
++
++	mipi_dsi_dcs_enter_sleep_mode_multi(&dsi_ctx);
++	mipi_dsi_msleep(&dsi_ctx, 160);
++
++	return dsi_ctx.accum_err;
++}
++
++static int sofef03f_panel_prepare(struct drm_panel *panel)
++{
++	struct sofef03f_panel *ctx = to_sofef03f_panel(panel);
++	int ret;
++
++	ret = regulator_bulk_enable(ARRAY_SIZE(sofef03f_supplies), ctx->supplies);
++	if (ret < 0)
++		return ret;
++
++	sofef03f_panel_reset(ctx);
++
++	ret = sofef03f_panel_on(ctx);
++	if (ret < 0) {
++		gpiod_set_value_cansleep(ctx->reset_gpio, 0);
++		gpiod_set_value_cansleep(ctx->enable_gpio, 0);
++		regulator_bulk_disable(ARRAY_SIZE(sofef03f_supplies), ctx->supplies);
++		return ret;
++	}
++
++	return 0;
++}
++
++static int sofef03f_disable(struct drm_panel *panel)
++{
++	struct sofef03f_panel *ctx = to_sofef03f_panel(panel);
++
++	sofef03f_panel_off(ctx);
++
++	return 0;
++}
++
++static int sofef03f_panel_unprepare(struct drm_panel *panel)
++{
++	struct sofef03f_panel *ctx = to_sofef03f_panel(panel);
++
++	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
++	gpiod_set_value_cansleep(ctx->enable_gpio, 0);
++	regulator_bulk_disable(ARRAY_SIZE(sofef03f_supplies), ctx->supplies);
++
++	return 0;
++}
++
++static const struct drm_display_mode sofef03f_panel_mode = {
++ .clock = 1180 * 3620 * 60 / 1000,
++ .hdisplay = 1080, .hsync_start = 1132, .hsync_end = 1156, .htotal = 1180,
++ .vdisplay = 2400, .vsync_start = 3608, .vsync_end = 3612, .vtotal = 3620,
++ .width_mm = 68, .height_mm = 145,
++ .type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
++};
++
++static int sofef03f_panel_get_modes(struct drm_panel *panel, struct drm_connector *connector)
++{
++	struct drm_display_mode mode = sofef03f_panel_mode;
++	unsigned int refresh = mode_90hz ? 90 : 60;
++
++	if (mode_90hz && !uncompressed) {
++		/* HD1901 stock timing@1: vfp=4, vpw=4, vbp=8 -> vtotal=2416 @ 90 Hz */
++		mode.vsync_start = 2404;
++		mode.vsync_end = 2408;
++		mode.vtotal = 2416;
++		mode.clock = mode.htotal * mode.vtotal * refresh / 1000;
++	}
++	/* CMD-mode porches describe transfer overhead, not panel scan timing.
++	 * With DSC the host uses htotal - hdisplay + hdisplay/3 for link clocks (~1.10 Gbps/lane).
++	 */
++	if (vendor_link_rate && !uncompressed) {
++		mode.hsync_start += 384;
++		mode.hsync_end += 384;
++		mode.htotal += 384;
++		mode.clock = mode.htotal * mode.vtotal * refresh / 1000;
++	}
++ if (uncompressed) {
++  mode.vsync_start = 2420;
++  mode.vsync_end = 2424;
++  mode.vtotal = 2432;
++  mode.clock = 1180 * 2432 * 60 / 1000;
++ }
++ return drm_connector_helper_get_modes_fixed(connector, &mode);
++}
++
++static const struct drm_panel_funcs sofef03f_panel_panel_funcs = {
++	.prepare = sofef03f_panel_prepare,
++	.enable = sofef03f_enable,
++	.disable = sofef03f_disable,
++	.unprepare = sofef03f_panel_unprepare,
++	.get_modes = sofef03f_panel_get_modes,
++};
++
++static int sofef03f_panel_bl_update_status(struct backlight_device *bl)
++{
++	struct mipi_dsi_device *dsi = bl_get_data(bl);
++	struct sofef03f_panel *ctx = mipi_dsi_get_drvdata(dsi);
++	int err;
++	u16 brightness = (u16)backlight_get_brightness(bl);
++
++	if (!ctx->panel.prepared)
++		return 0;
++
++	/* This panel ignores HS brightness writes; retain DCS LP mode. */
++	dsi->mode_flags |= MIPI_DSI_MODE_LPM;
++
++	err = mipi_dsi_dcs_set_display_brightness_large(dsi, brightness);
++	if (err < 0)
++		return err;
++
++	dsi->mode_flags |= MIPI_DSI_MODE_LPM;
++
++	return 0;
++}
++
++static const struct backlight_ops sofef03f_panel_bl_ops = {
++	.update_status = sofef03f_panel_bl_update_status,
++};
++
++static struct backlight_device *
++sofef03f_create_backlight(struct mipi_dsi_device *dsi)
++{
++	struct device *dev = &dsi->dev;
++	const struct backlight_properties props = {
++		.type = BACKLIGHT_PLATFORM,
++		.brightness = 160,
++		.max_brightness = 1023,
++	};
++
++	return devm_backlight_device_register(dev, dev_name(dev), dev, dsi,
++					      &sofef03f_panel_bl_ops, &props);
++}
++
++static int sofef03f_panel_probe(struct mipi_dsi_device *dsi)
++{
++	struct device *dev = &dsi->dev;
++	struct sofef03f_panel *ctx;
++	int ret;
++
++	ctx = devm_drm_panel_alloc(dev, struct sofef03f_panel, panel,
++				   &sofef03f_panel_panel_funcs,
++				   DRM_MODE_CONNECTOR_DSI);
++	if (IS_ERR(ctx))
++		return PTR_ERR(ctx);
++
++	ret = devm_regulator_bulk_get_const(dev,
++					    ARRAY_SIZE(sofef03f_supplies),
++					    sofef03f_supplies,
++					    &ctx->supplies);
++	if (ret)
++		return dev_err_probe(dev, ret, "Failed to get regulators\n");
++
++	ctx->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_LOW);
++	if (IS_ERR(ctx->reset_gpio))
++		return dev_err_probe(dev, PTR_ERR(ctx->reset_gpio),
++				     "Failed to get reset-gpios\n");
++
++	ctx->enable_gpio = devm_gpiod_get(dev, "enable", GPIOD_OUT_LOW);
++	if (IS_ERR(ctx->enable_gpio))
++		return dev_err_probe(dev, PTR_ERR(ctx->enable_gpio), "enable GPIO\n");
++	ctx->dsi = dsi;
++	mipi_dsi_set_drvdata(dsi, ctx);
++
++	dsi->lanes = 4;
++	dsi->format = MIPI_DSI_FMT_RGB888;
++	/* Forced continuous HS clock corrupts this panel's received pixels.
++  * Confirmed by LP red / HS blue direct-write A/B testing on hotdogb.
++  */
++ dsi->mode_flags = MIPI_DSI_MODE_LPM | MIPI_DSI_CLOCK_NON_CONTINUOUS |
++                   MIPI_DSI_MODE_DSC_ALL_SLICES_IN_PKT;
++ ctx->dsc.dsc_version_major = 1;
++ ctx->dsc.dsc_version_minor = 1;
++ ctx->dsc.slice_height = 30;
++ ctx->dsc.slice_width = 540;
++ ctx->dsc.slice_count = 2;
++ ctx->dsc.bits_per_component = 8;
++ ctx->dsc.bits_per_pixel = 8 << 4;
++ ctx->dsc.block_pred_enable = true;
++ if (!uncompressed)
++  dsi->dsc = &ctx->dsc;
++
++	ctx->panel.prepare_prev_first = true;
++
++	ctx->panel.backlight = sofef03f_create_backlight(dsi);
++	if (IS_ERR(ctx->panel.backlight))
++		return dev_err_probe(dev, PTR_ERR(ctx->panel.backlight),
++				     "Failed to create backlight\n");
++
++	drm_panel_add(&ctx->panel);
++
++	ret = mipi_dsi_attach(dsi);
++	if (ret < 0) {
++		dev_err(dev, "Failed to attach to DSI host: %d\n", ret);
++		drm_panel_remove(&ctx->panel);
++		return ret;
++	}
++
++	return 0;
++}
++
++static void sofef03f_panel_remove(struct mipi_dsi_device *dsi)
++{
++	struct sofef03f_panel *ctx = mipi_dsi_get_drvdata(dsi);
++	int ret;
++
++	ret = mipi_dsi_detach(dsi);
++	if (ret < 0)
++		dev_err(&dsi->dev, "Failed to detach from DSI host: %d\n", ret);
++
++	drm_panel_remove(&ctx->panel);
++}
++
++static const struct of_device_id sofef03f_panel_of_match[] = {
++	{ .compatible = "samsung,sofef03f" },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(of, sofef03f_panel_of_match);
++
++static struct mipi_dsi_driver sofef03f_panel_driver = {
++	.probe = sofef03f_panel_probe,
++	.remove = sofef03f_panel_remove,
++	.driver = {
++		.name = "panel-samsung-sofef03f",
++		.of_match_table = sofef03f_panel_of_match,
++	},
++};
++
++module_mipi_dsi_driver(sofef03f_panel_driver);
++
++MODULE_AUTHOR("Casey Connolly <casey.connolly@linaro.org>");
++MODULE_DESCRIPTION("DRM driver for Samsung SOFEF03F DDIC");
++MODULE_LICENSE("GPL v2");

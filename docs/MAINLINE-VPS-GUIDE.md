@@ -27,7 +27,7 @@
 | **2026-12-06 / Test #2** | `dtbo_b-hotdogb-noop.img` flashed to `dtbo_b` + `boot-hotdogb-7.0-test-raw.img` (44 MiB, `Image` 39 MiB, `RANDOMIZE_BASE=y`) via `fastboot boot` | Did **not** bounce to Fastboot (DTBO passed!); rebooted into LineageOS Recovery (`18D1:D001`, ADB `unauthorized`) | Auditing `validate-mainline616-build.sh` revealed two hard ABL contracts violated by Test #2: (1) uncompressed `Image` was 39 MiB — **12 MiB over ABL's `0x01AD0000` (26.8 MiB) direct-entry ceiling**, overlapping `dtb_offset` (`0x01f00000` = 31 MiB); (2) `CONFIG_RANDOMIZE_BASE` (KASLR) was enabled. Switched base `.config` to `config-oneplus-hotdog-mainline616.aarch64`, forced `.quad 0x01ad0000` + hard build-size check (`<= 28114944` B), disabled `RANDOMIZE_BASE`, enabled `QCOM_WDT=y`, added `ufs-qcom` DMA32 patch, and switched QUP/I2C to FIFO mode (`/delete-property/ iommus` + `dmas`) with `fsa_usbc_ana_en` (`gpio100`). |
 | **2026-12-06 / Test #3** | ABL-contract-verified `7.0.0-hotdogb-vps` (`Image` 25,243,656 B <= `0x01AD0000`, `RANDOMIZE_BASE=n`, `QCOM_WDT=y`, `ufs-qcom` DMA32, FIFO I2C) via `fastboot boot` (raw & AVB) | Raw bounced to Fastboot; AVB returned `Failed to load/authenticate boot image: Load Error` | Confirmed `hotdog-linux-bringup`'s finding: OnePlus 7T-series ABL rejects `fastboot boot` for mainline/AVB images; direct boot tests must flash the AVB-footed image to `boot_b` (keeping full 96 MiB `backups/HD1901/boot_b.img` + untouched slot A for instant rollback). |
 | **2026-12-06 / Test #4** | Flashed `boot-hotdogb-7.0-test-avb.img` (`os_patch_level=2026-02`) to `boot_b` + `dtbo_b-hotdogb-noop.img` (`2248561` B, unaligned) | Webcam (`DSHOW 1`) showed OnePlus red `"The current image(boot/recovery) have been destroyed"` screen at +5s | Two exact packaging bugs found via binary diff against `backups/HD1901/`: (1) `dtbo_b-hotdogb-noop.img` was **not 4096-byte page-aligned** (`2248561 % 4096 != 0`) and lacked `com.android.build.dtbo.fingerprint`; (2) `boot.img` had `os_patch_level=2026-02` (rollback vs `2026-10` on device). Fixed both (`2248704` B = exact 549×4096 + `osver=0` matching `hotdog-linux-bringup`). |
-| **2026-12-06 / Test #5** | Fixed 4096-aligned `dtbo_b-hotdogb-noop.img` (`1105b4cc...`) + `osver=0` `boot-hotdogb-7.0-test-avb.img` + `fastboot set_active b` | **No red screen!** Cleanly bounced back to Fastboot (`slot-retry-count:b` 7 → 6) in ~3s | Fixed red screen! Diffing live `HD1901` `boot_b.img` + `hotdog-linux-bringup` found two exact remaining gaps: (1) `qcom,msm-id` needed `<361 0x20000>` (`0x169`, SM8150P / Snapdragon 855+) alongside `<339 0x20000>`; (2) ABL requires stock-derived filtered `dtbo_b` (`filter-dtbo-overlay.py` dropping `fragment@46/59/60`), not pure empty no-op DTBO. |
+| **2026-12-06 / Test #5** | Fixed 4096-aligned `dtbo_b-hotdogb-noop.img` (`1105b4cc...`) + `osver=0` `boot-hotdogb-7.0-test-avb.img` + `fastboot set_active b` | **No red screen!** Cleanly bounced back to Fastboot (`<DEVICE_SERIAL>`, `slot-retry-count:b` 7 → 6) in ~3s | Fixed red screen! Diffing live `HD1901` `boot_b.img` + `hotdog-linux-bringup` found two exact remaining gaps: (1) `qcom,msm-id` needed `<361 0x20000>` (`0x169`, SM8150P / Snapdragon 855+) alongside `<339 0x20000>`; (2) ABL requires stock-derived filtered `dtbo_b` (`filter-dtbo-overlay.py` dropping `fragment@46/59/60`), not pure empty no-op DTBO. |
 | **2026-12-07 / Test #6** | `dtbo_b-hotdogb-filtered.img` (`c5bb7db1...`) + updated DTB (`qcom,msm-id` 339 + 361) + `boot-hotdogb-7.0-test-avb.img` | **BREAKTHROUGH — DIRECT MAINLINE LINUX 7.0.0 BOOT!** White `primary_entry` canary bar visible on webcam (`test6_t10.jpg`) + Linux USB gadget `VID_0525&PID_A4A2` (`g_ether`) enumerated live on Windows! | Built-in `CONFIG_USB_ETH=y` (`g_ether`) grabbed UDC `a600000.usb` before `/init` could bind our `configfs` NCM+ACM gadget. Disabled `CONFIG_USB_ETH` and added composite IAD (`0x1d6b:0x0104`, `EF/02/01`) for native Windows 11 NCM (`172.16.42.1`) + ACM (`ttyGS0`) in Test #7. |
 | **2026-12-07 / Test #7** | `boot-hotdogb-7.0-test-avb.img` (`CONFIG_USB_ETH=n`, composite `1d6b:0104` NCM+ACM) | **FULL LIVE LINUX 7.0.0 SHELL + 426 Mbps USB NCM!** Verified `Linux 7.0.0-hotdogb-vps+`, 8 cores, 7407 MB RAM, all 6 UFS LUNs, `/dev/sde31` `modem_b` firmware, `bq27411-0` (`100%`, `4.45 V`, `27.4 °C`), `pm8150b-charger` live hardware charge-cutoff (`Unknown`→`Discharging`/`online=0`, USB stayed UP!), `fsa4480`, Power/Vol keys. | Live `dmesg` pinpointed the 2 remaining DTS fixes: (1) `simpledrm` `-12` needed `no-map;` restored on `fb_mem`; (2) `i2c17` S3706A touch needed `gpi_dma2` + `qupv3_id_2` `iommus` + `i2c17` `dmas` (GPI DMA mode). Applied both fixes and built standalone `boot-hotdogb-7.0-vps-avb.img` + persistent Alpine 3.21 ARM64 `hotdogb-vps-rootfs.simg`. |
 | **2026-12-07 / VPS #1–#8** | Persistent UFS rootfs bring-up (`PARTNAME=userdata`, dynamic sysfs lookup, `0008` 128-byte kmalloc DMA alignment, `0010` Samsung `KLUDG4UHDB-B2D1` VPD, `QCOM_GPI_DMA=m` / `RMI4_I2C=m`, QEMU-free native `apk.static`) | 1080×2400 `simpledrm` display verified (8 Tux penguins, canary bar removed); UFS mounted `PARTNAME=userdata` cleanly and `switch_root`ed into Alpine OpenRC! | Offline audit caught missing `provide net` in `hotdogb-usb-gadget`, `fsck` `LABEL=` passno=1 in `/etc/fstab`, and late `ttyGS0` getty. Fixed all three. |
@@ -106,13 +106,14 @@ Inside **WSL2 (`Ubuntu-22.04`)**:
 
 ```bash
 # 1. Build Linux 7.0.0 kernel + DTB + modules
-./scripts/build-kernel-7.0.sh
+tr -d '\r' < <WORKSPACE>/40-mainline-linux/hotdogb-7.0-port/build-kernel-7.0.sh > ~/hotdogb-mainline/build-kernel-7.0.sh
+chmod +x ~/hotdogb-mainline/build-kernel-7.0.sh
+~/hotdogb-mainline/build-kernel-7.0.sh
 
-# 2. Pack 96 MiB AVB-verified production boot.img
-./scripts/build-vps-bootimg.sh
-
-# 3. Build persistent Alpine 3.21 ARM64 sparse ext4 rootfs
-sudo ./scripts/build-vps-rootfs.sh
+# 2. Pack Alpine 3.21 diagnostic initramfs + header-v2 test boot.img
+tr -d '\r' < <WORKSPACE>/40-mainline-linux/hotdogb-7.0-port/build-test-bootimg.sh > ~/hotdogb-mainline/build-test-bootimg.sh
+chmod +x ~/hotdogb-mainline/build-test-bootimg.sh
+~/hotdogb-mainline/build-test-bootimg.sh
 ```
 
 ---
@@ -120,7 +121,7 @@ sudo ./scripts/build-vps-rootfs.sh
 ## 5. Non-Destructive First Boot Test (`fastboot boot`)
 
 ### Windows 11 USB ADB Note (LineageOS `05C6:90DB` / `22D9:2765`)
-LineageOS 23.2 advertises Microsoft OS Descriptor `MSFT100` (`os_desc/use=1`) without `DeviceInterfaceGUIDs`, so Windows 11 auto-binds generic `winusb.inf` and `adb.exe` ignores the interface. To fix permanently on Windows 11, run `scripts/fix-win11-adb-guid.ps1` once in an **Administrator PowerShell** window (sets `DeviceInterfaceGUIDs = {F72FE0D4-CBCB-407D-8814-9ED673D0DD6B}` and restarts the USB interface).
+LineageOS 23.2 advertises Microsoft OS Descriptor `MSFT100` (`os_desc/use=1`) without `DeviceInterfaceGUIDs`, so Windows 11 auto-binds generic `winusb.inf` and `adb.exe` ignores the interface. To fix permanently on Windows 11, run [fix-win11-adb-guid.ps1](../scripts/fix-win11-adb-guid.ps1) once in an **Administrator PowerShell** window (sets `DeviceInterfaceGUIDs = {F72FE0D4-CBCB-407D-8814-9ED673D0DD6B}` and restarts the USB interface).
 
 `fastboot boot` loads the image **into RAM only**—it does **not** touch `boot_b`, `super`, or `userdata`. Holding Power for 10 seconds (or running `reboot`) returns straight to LineageOS.
 
@@ -180,3 +181,14 @@ fastboot flash dtbo_b   .\40-mainline-linux\backups\HD1901\dtbo_b.img
 fastboot flash vbmeta_b .\40-mainline-linux\backups\HD1901\vbmeta_b.img
 fastboot reboot
 ```
+
+
+### Hardware Bring-Up Sprint (`v1.1.0` — 2026-12-07)
+- **Issue `#8` (Closed — Slot A/B Rollback Stress Test):** Deployed intentional `panic=3` initramfs crash image to inactive Slot `_b` via `hotdogb-ab-deploy.sh`; ABL exhausted retries (~65s), marked `SLOT _b: Active=0, Successful=0, Bootable=0`, and automatically rolled back to Golden Slot `_a` with SSH and OLED dashboard restored hands-free.
+- **Issue `#4` (Closed — Prime 2.96 GHz OPP & Thermal Cap):** Added `cpu7_opp21: opp-2956800000` to `&cpu7_opp_table` (eliminating `Voltage update failed freq=2956800`, unlocking `cpu7 cur_freq=2956800`) and deployed 4-tier TSENS + battery `hotdogb-thermal-cap.sh` OpenRC daemon (verified live tier throttling `2956800 -> 2323200 -> 2956800 kHz`).
+- **Issue `#2` (Closed — Adreno 640 GPU Vulkan 1.3):** Enabled `CONFIG_DRM_MSM=m` (`separate_gpu_kms=1`), `&gpu`/`&gmu`/`&gpu_zap_shader`, extracted real HD1901 `a630_sqe.fw` + `a640_gmu.bin` + `a640_zap.*` from `vendor_a` inside `PARTNAME=super`. Verified GMU `v2.0.261`, `257..675 MHz` devfreq, `Turnip Adreno (TM) 640` Vulkan `1.3.289`, and live 2.15B-FLOP FP32 FMA compute shader (**92.5 GFLOPS**, `err=8.13e-05`, zero GPU SMMU faults).
+- **Issue `#9` (Closed — Hexagon 690 CDSP & PSCI `cpuidle`):** Added 16 MiB `<4 GiB` `fastrpc_mem` DMA pool + enabled `&remoteproc_cdsp` (`cdsp.mdt` + `fastrpc_shell*`). Verified `remoteproc1: cdsp state=running`, `/dev/fastrpc-cdsp`, and live `FASTRPC_IOCTL_INIT_ATTACH -> OK` (0 SMMU faults). Removed `cpuidle.off=1`: verified `WFI` + `cpu-sleep-0-0` across all 3 Kryo 485 clusters and **0.94 W** OLED-blanked idle draw (dropping to **0.63 W** with native DSI DPMS).
+- **Issue `#5` (Closed — Native 90 Hz DSI/DPU `samsung,sofef03f`):** Added clean upstreamable patches `0004` (`MIPI_DSI_MODE_DSC_ALL_SLICES_IN_PKT` + clear ABL continuous-clock bits) and `0005` (`panel-samsung-sofef03f.c` with LP hardware backlight `0..1023`, true DPMS, and stock HD1901 `timing@1` 90 Hz `0x60 0x10` + `vtotal=2416`). Verified live via Trust webcam: `1080x2400 @ 90 Hz` (`vsync=502`, `underrun=0`), hardware backlight dimming, **0.63 W** true DPMS sleep/wake, and simultaneous Adreno 640 Vulkan compute!
+- **Issue `#7` (Updated, Open for Physical Dock Swap):** Fixed `CONFIG_TYPEC_TCPM`, `CONFIG_USB_ROLE_SWITCH`, `CONFIG_USB_XHCI_HCD`, `CONFIG_USB_XHCI_PLATFORM`, `CONFIG_TYPEC_DP_ALTMODE`. Verified `/sys/class/typec/port0` (`dual`, PD 3.0), `a600000.usb-role-switch`, `xhci-hcd`, `r8152`, `usb-storage`, and `eth0` DHCP hook; awaiting user's physical PD hub + RTL8153 dock test.
+- **Issue `#3` (Updated, Open on Upstream Iris1 Blocker):** Added `0003-media-venus-add-sm8150-support.patch` + `video-codec@aa00000` + real HD1901 `venus.mdt` (`VIDEO.IR.1.2`). Verified `venus hw version 5.10.2f`, `VIDEO_PLL0` 200 MHz scaling, `/dev/video0` + `/dev/video1` registration, and HFI `SESSION_START`; documented remaining Iris1 first-frame `ETB` completion gap.
+- **Both Slot A and Slot B** synced identically to verified `v1.1.0` (`boot` SHA-256 `46121f8c...`, `dtbo` SHA-256 `c5bb7db1...`, both `Bootable=1, Successful=1`).

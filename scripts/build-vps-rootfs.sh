@@ -162,9 +162,9 @@ EOF
 mkdir -p "$ROOTFS/var/lib/misc"
 chown 101:101 "$ROOTFS/var/lib/misc" 2>/dev/null || true
 
-# Copy charge-guard, stats screen, touch controller, dash CLI, and board BDF packer
+# Copy charge-guard, thermal-cap, stats screen, touch controller, dash CLI, and board BDF packer
 mkdir -p "$ROOTFS/usr/local/bin"
-for f in hotdogb-charge-guard.sh hotdogb-stats-screen.sh hotdogb-touch-ctrl.py hotdogb-dash hotdogb-prepare-board.py; do
+for f in hotdogb-charge-guard.sh hotdogb-thermal-cap.sh hotdogb-stats-screen.sh hotdogb-touch-ctrl.py hotdogb-dash hotdogb-prepare-board.py; do
     sed 's/\r$//' "$PORT_DIR/rootfs-overlay/usr/local/bin/$f" > "$ROOTFS/usr/local/bin/$f"
     chmod 755 "$ROOTFS/usr/local/bin/$f"
 done
@@ -233,7 +233,9 @@ start() {
         if mount -o ro "$MODEM_DEV" /mnt/modem_ro 2>/dev/null; then
             for f in /mnt/modem_ro/image/modem.* /mnt/modem_ro/image/mba* \
                      /mnt/modem_ro/image/wlanmdsp.mbn /mnt/modem_ro/image/bdwlan* \
-                     /mnt/modem_ro/image/data.msc /mnt/modem_ro/image/modem*.jsn; do
+                     /mnt/modem_ro/image/data.msc /mnt/modem_ro/image/modem*.jsn \
+                     /mnt/modem_ro/image/cdsp.* /mnt/modem_ro/image/cdspr.jsn \
+                     /mnt/modem_ro/image/venus.*; do
                 [ -f "$f" ] && cp -f "$f" "$FW_DST/" 2>/dev/null || true
             done
             [ -f "$FW_DST/wlanmdsp.mbn" ] && cp -f "$FW_DST/wlanmdsp.mbn" "$ATH_DST/wlanmdsp.mbn"
@@ -241,6 +243,56 @@ start() {
             rm -f "$ATH_DST/board-2.bin.zst"
             [ -x /usr/local/bin/hotdogb-prepare-board.py ] && python3 /usr/local/bin/hotdogb-prepare-board.py >/dev/null 2>&1 || true
         fi
+    fi
+    DSP_DEV=$(find_part_by_name dsp_b || find_part_by_name dsp_a || true)
+    if [ ! -f "$FW_DST/fastrpc_shell_3" ] && [ -n "$DSP_DEV" ] && [ -b "$DSP_DEV" ]; then
+        mkdir -p /mnt/dsp_ro /usr/share/qcom/cdsp
+        if mount -o ro "$DSP_DEV" /mnt/dsp_ro 2>/dev/null; then
+            cp -f /mnt/dsp_ro/cdsp/fastrpc_shell* "$FW_DST/" 2>/dev/null || true
+            cp -f /mnt/dsp_ro/cdsp/* /usr/share/qcom/cdsp/ 2>/dev/null || true
+            umount /mnt/dsp_ro 2>/dev/null || true
+        fi
+    fi
+    if [ ! -f /lib/firmware/qcom/a640_gmu.bin ] && command -v python3 >/dev/null 2>&1; then
+        python3 - <<'PYFW' >/dev/null 2>&1 || true
+import os, struct, subprocess, shutil
+super_dev = None
+for name in os.listdir("/sys/class/block"):
+    p = f"/sys/class/block/{name}/uevent"
+    if os.path.exists(p) and "PARTNAME=super\n" in open(p).read():
+        super_dev = "/dev/" + name; break
+if super_dev:
+    with open(super_dev, "rb") as f:
+        f.seek(4096)
+        if struct.unpack("<I", f.read(4))[0] == 0x616c4467:
+            f.seek(12288); hdr = f.read(256)
+            hsize = struct.unpack("<I", hdr[8:12])[0]; tsize = struct.unpack("<I", hdr[44:48])[0]
+            p_off, p_num, p_es = struct.unpack("<III", hdr[80:92])
+            e_off, e_num, e_es = struct.unpack("<III", hdr[92:104])
+            f.seek(12288 + hsize); tables = f.read(tsize)
+            exts = [struct.unpack("<QIQI", tables[e_off+i*e_es:e_off+i*e_es+24]) for i in range(e_num)]
+            for i in range(p_num):
+                off = p_off + i * p_es
+                nm = tables[off:off+36].split(b"\x00", 1)[0].decode(errors="replace")
+                if nm in ("vendor_a", "vendor_b"):
+                    _, fe, ne, _ = struct.unpack("<IIII", tables[off+36:off+52])
+                    if ne > 0:
+                        cand = exts[fe][2] * 512
+                        f.seek(cand + 0x438)
+                        if f.read(2) == b"\x53\xef":
+                            os.makedirs("/mnt/vendor_ro", exist_ok=True)
+                            subprocess.run(["mount", "-o", f"ro,loop,offset={cand}", super_dev, "/mnt/vendor_ro"], check=True)
+                            try:
+                                for fn in ("a630_sqe.fw", "a630_gmu.bin", "a640_gmu.bin"):
+                                    src = f"/mnt/vendor_ro/firmware/{fn}"
+                                    if os.path.exists(src): shutil.copy2(src, f"/lib/firmware/qcom/{fn}")
+                                for fn in os.listdir("/mnt/vendor_ro/firmware"):
+                                    if fn.startswith("a640_zap."):
+                                        shutil.copy2(f"/mnt/vendor_ro/firmware/{fn}", f"/lib/firmware/qcom/sm8150/oneplus/hotdogb/{fn}")
+                            finally:
+                                subprocess.run(["umount", "/mnt/vendor_ro"], check=False)
+                            break
+PYFW
     fi
     if [ ! -f /var/lib/hotdogb-triggers-done ]; then
         /bin/busybox --install -s >/dev/null 2>&1 || true
@@ -410,10 +462,13 @@ sed -i 's|^tty1::|#tty1::|' "$ROOTFS/etc/inittab"
 sed -i '/ttyGS0/d' "$ROOTFS/etc/inittab"
 sed -i '1i ::sysinit:/usr/local/bin/hotdogb-early-shell.sh' "$ROOTFS/etc/inittab"
 
-# Ensure Docker bridge/NAT, firewall, and S3706A touch modules load cleanly at boot
-for m in bridge br_netfilter nf_conntrack nft_ct nf_nat nft_masq nft_compat xt_MASQUERADE xt_addrtype xt_conntrack gpi rmi_core rmi_i2c; do
+# Ensure Docker bridge/NAT, firewall, S3706A touch, and native DPU/DSI + Adreno 640 modules load cleanly at boot
+for m in bridge br_netfilter nf_conntrack nft_ct nf_nat nft_masq nft_compat xt_MASQUERADE xt_addrtype xt_conntrack gpi rmi_core rmi_i2c dispcc-sm8250 qcom-refgen-regulator panel-samsung-sofef03f msm; do
     grep -qx "$m" "$ROOTFS/etc/modules" || echo "$m" >> "$ROOTFS/etc/modules"
 done
+mkdir -p "$ROOTFS/etc/modprobe.d"
+echo "options msm separate_gpu_kms=1" > "$ROOTFS/etc/modprobe.d/msm.conf"
+echo "options panel-samsung-sofef03f mode_90hz=1" > "$ROOTFS/etc/modprobe.d/sofef03f.conf"
 
 # Enable Docker cgroupv2 cleanly + nftables skeleton
 mkdir -p "$ROOTFS/etc/docker"
@@ -529,9 +584,23 @@ start() {
 QEOF
 chmod 755 "$ROOTFS/etc/init.d/qbootctl"
 
+# SM8150-AC TSENS + battery thermal frequency cap daemon
+cat > "$ROOTFS/etc/init.d/hotdogb-thermal-cap" <<'TEOF'
+#!/sbin/openrc-run
+description="OnePlus 7T SM8150-AC TSENS + battery thermal frequency cap daemon"
+command="/usr/local/bin/hotdogb-thermal-cap.sh"
+command_background="yes"
+pidfile="/run/hotdogb-thermal-cap.pid"
+
+depend() {
+    need localmount
+}
+TEOF
+chmod 755 "$ROOTFS/etc/init.d/hotdogb-thermal-cap"
+
 for s in devfs dmesg sysfs procfs cgroups udev udev-trigger hotdogb-watchdog; do add_svc "$s" sysinit; done
 for s in root localmount loopback modules hostname bootmisc sysctl swclock seedrng syslog hotdogb-usb-gadget dnsmasq sshd; do add_svc "$s" boot; done
-for s in hotdogb-firstboot qbootctl nftables chronyd hotdogb-wifi docker hotdogb-charge-guard hotdogb-stats-screen; do add_svc "$s" default; done
+for s in hotdogb-firstboot qbootctl nftables chronyd hotdogb-wifi docker hotdogb-charge-guard hotdogb-thermal-cap hotdogb-stats-screen; do add_svc "$s" default; done
 for s in mount-ro killprocs savecache; do add_svc "$s" shutdown; done
 
 # Show OpenRC boot status on tty0 and persist /var/log/rc.log
