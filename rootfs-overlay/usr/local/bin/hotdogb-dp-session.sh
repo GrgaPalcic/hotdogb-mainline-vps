@@ -51,7 +51,7 @@ log() {
 }
 
 # Safe KEY=VALUE parse
-DP_SESSION="terminal"
+DP_SESSION="labwc"
 DP_OLED_MODE="blank"
 TERM_AUTOLOGIN=0
 if [ -r "$CONF_FILE" ]; then
@@ -95,16 +95,27 @@ is_running() {
 stop_session() {
     if is_running; then
         read -r pid < "$PID_FILE" 2>/dev/null || pid=""
-        log "Stopping docked Wayland session (pid=$pid)..."
+        pgrp=""
+        if [ -r "/proc/$pid/stat" ]; then
+            pgrp=$(sed 's/.*) //' "/proc/$pid/stat" 2>/dev/null | awk '{print $3}')
+        fi
+        log "Stopping docked Wayland session (pid=$pid, pgid=${pgrp:-none})..."
+        # Signal entire process group so compositor, waybar, apps, and private dbus-daemon all exit
+        if [ -n "$pgrp" ] && [ "$pgrp" -gt 1 ] 2>/dev/null && [ "$pgrp" != "$$" ]; then
+            kill -TERM -- "-$pgrp" 2>/dev/null || true
+        fi
         kill -TERM "$pid" 2>/dev/null || true
         i=0
         while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 15 ]; do
             sleep 0.2 2>/dev/null || sleep 1
             i=$((i + 1))
         done
+        if [ -n "$pgrp" ] && [ "$pgrp" -gt 1 ] 2>/dev/null && [ "$pgrp" != "$$" ]; then
+            kill -KILL -- "-$pgrp" 2>/dev/null || true
+        fi
         kill -KILL "$pid" 2>/dev/null || true
     fi
-    rm -f "$PID_FILE"
+    rm -f "$PID_FILE" /run/user/0/wayland-* 2>/dev/null || true
 
     if [ -r "$SEATD_PID_FILE" ]; then
         read -r spid < "$SEATD_PID_FILE" 2>/dev/null || spid=""
@@ -146,12 +157,21 @@ start_session() {
 
     # Pick requested session binary with graceful fallback
     CMD=""
+    WLR_RENDERER_ENV="export WLR_RENDERER=pixman"
     case "$DP_SESSION" in
         sway)
-            command -v sway >/dev/null 2>&1 && CMD="sway"
+            if command -v sway >/dev/null 2>&1; then
+                CMD="sway"
+            fi
             ;;
         labwc)
-            command -v labwc >/dev/null 2>&1 && CMD="labwc"
+            if command -v labwc >/dev/null 2>&1; then
+                if command -v dbus-run-session >/dev/null 2>&1; then
+                    CMD="dbus-run-session -- labwc"
+                else
+                    CMD="labwc"
+                fi
+            fi
             ;;
     esac
 
@@ -164,9 +184,8 @@ start_session() {
                 TERM_CMD="/bin/login"
             fi
             CMD="cage -s -- foot -f 'DejaVu Sans Mono:size=14' -e $TERM_CMD"
-            WLR_RENDERER_ENV="export WLR_RENDERER=pixman"
         else
-            log "Wayland stack (cage/foot) not installed; keeping fbcon on VT1"
+            log "Wayland stack (labwc/cage/foot) not installed; keeping fbcon on VT1"
             return 0
         fi
     fi
@@ -176,7 +195,7 @@ start_session() {
     rc-service hotdogb-stats-screen stop >/dev/null 2>&1 || true
     oled_apply_dock_mode
 
-    # Launch on VT7 cleanly with -w (wait) and record the actual compositor PID before exec
+    # Launch on VT7 in its own session/process-group so stop_session() kills -PGID and frees 100% RAM
     rm -f "$PID_FILE"
     setsid openvt -c 7 -s -w -- sh -c "
         echo \$\$ > '$PID_FILE'
@@ -184,6 +203,7 @@ start_session() {
         export WLR_DRM_DEVICES='$KMS_CARD'
         export WLR_LIBINPUT_NO_DEVICES=1
         export LIBSEAT_BACKEND=seatd
+        export XDG_CURRENT_DESKTOP=wlroots
         ${WLR_RENDERER_ENV:-:}
         export HOME=/root
         exec $CMD >> '$LOG_FILE' 2>&1

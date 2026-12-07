@@ -1,0 +1,32 @@
+* {
+  font-family: "DejaVu Sans", sans-serif;
+  font-size: 13px;
+  border: none;
+  border-radius: 0;
+}
+window#waybar {
+  background: #161821;
+  color: #e2e8f0;
+  border-bottom: 1px solid #2d3348;
+}
+#custom-launcher, #custom-term {
+  background: #2563eb;
+  color: #ffffff;
+  padding: 0 10px;
+  margin: 3px 2px;
+  border-radius: 4px;
+}
+#custom-term {
+  background: #334155;
+}
+#taskbar button {
+  padding: 0 8px;
+  color: #cbd5e1;
+}
+#taskbar button.active {
+  background: #2d3348;
+  color: #ffffff;
+}
+#clock, #cpu, #memory, #battery, #network {
+  padding: 0 8px;
+}

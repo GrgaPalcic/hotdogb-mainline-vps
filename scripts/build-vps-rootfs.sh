@@ -207,7 +207,7 @@ echo "=== [3/7] Installing production VPS + Qualcomm SM8150 packages via apk.sta
     docker docker-cli docker-cli-compose docker-openrc \
     qbootctl qbootctl-openrc \
     bluez bluez-openrc bluez-btmgmt \
-    seatd cage foot font-dejavu mesa-dri-gallium \
+    seatd cage labwc waybar fuzzel dbus foot font-dejavu mesa-dri-gallium \
     linux-firmware-ath10k \
     rmtfs@edge tqftpserv@edge
 
@@ -295,6 +295,14 @@ mkdir -p "$ROOTFS/usr/local/bin"
 for f in hotdogb-charge-guard.sh hotdogb-thermal-cap.sh hotdogb-bt-init.sh hotdogb-dp-session.sh hotdogb-console.sh hotdogb-stats-screen.sh hotdogb-touch-ctrl.py hotdogb-dash hotdogb-prepare-board.py; do
     sed 's/\r$//' "$PORT_DIR/rootfs-overlay/usr/local/bin/$f" > "$ROOTFS/usr/local/bin/$f"
     chmod 755 "$ROOTFS/usr/local/bin/$f"
+done
+mkdir -p "$ROOTFS/root/.config/labwc" "$ROOTFS/root/.config/waybar"
+for f in autostart rc.xml menu.xml; do
+    sed 's/\r$//' "$PORT_DIR/rootfs-overlay/root/.config/labwc/$f" > "$ROOTFS/root/.config/labwc/$f"
+done
+chmod 755 "$ROOTFS/root/.config/labwc/autostart"
+for f in config.jsonc style.css; do
+    sed 's/\r$//' "$PORT_DIR/rootfs-overlay/root/.config/waybar/$f" > "$ROOTFS/root/.config/waybar/$f"
 done
 
 # On-demand udev DRM hotplug rule (#29): zero overhead standalone, detached setsid launch when DP/HDMI connects

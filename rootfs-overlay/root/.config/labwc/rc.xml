@@ -1,0 +1,25 @@
+<?xml version="1.0"?>
+<labwc_config>
+  <theme>
+    <cornerRadius>6</cornerRadius>
+    <font name="DejaVu Sans" size="10" />
+  </theme>
+  <keyboard>
+    <default />
+    <keybind key="W-Return">
+      <action name="Execute" command="foot -f 'DejaVu Sans Mono:size=12'" />
+    </keybind>
+    <keybind key="W-d">
+      <action name="Execute" command="fuzzel" />
+    </keybind>
+    <keybind key="A-F2">
+      <action name="Execute" command="fuzzel" />
+    </keybind>
+    <keybind key="W-q">
+      <action name="Close" />
+    </keybind>
+    <keybind key="W-Up">
+      <action name="ToggleMaximize" />
+    </keybind>
+  </keyboard>
+</labwc_config>

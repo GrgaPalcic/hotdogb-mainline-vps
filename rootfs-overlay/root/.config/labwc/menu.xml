@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<openbox_menu>
+  <menu id="root-menu" label="Hotdogb VPS">
+    <item label="Terminal (foot)">
+      <action name="Execute" command="foot -f 'DejaVu Sans Mono:size=12'" />
+    </item>
+    <item label="App Launcher (fuzzel)">
+      <action name="Execute" command="fuzzel" />
+    </item>
+    <item label="System Monitor (top)">
+      <action name="Execute" command="foot -f 'DejaVu Sans Mono:size=12' -e top" />
+    </item>
+    <separator />
+    <item label="Reconfigure">
+      <action name="Reconfigure" />
+    </item>
+    <item label="Exit Desktop">
+      <action name="Exit" />
+    </item>
+  </menu>
+</openbox_menu>

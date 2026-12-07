@@ -1,0 +1,43 @@
+{
+  "layer": "top",
+  "position": "top",
+  "height": 30,
+  "spacing": 8,
+  "modules-left": ["custom/launcher", "custom/term", "wlr/taskbar"],
+  "modules-center": ["clock"],
+  "modules-right": ["cpu", "memory", "battery", "network"],
+  "custom/launcher": {
+    "format": " Apps ",
+    "on-click": "fuzzel",
+    "tooltip": false
+  },
+  "custom/term": {
+    "format": " Term ",
+    "on-click": "foot -f 'DejaVu Sans Mono:size=12'",
+    "tooltip": false
+  },
+  "wlr/taskbar": {
+    "format": "{title:.24}",
+    "on-click": "activate",
+    "on-click-middle": "close"
+  },
+  "clock": {
+    "format": "{:%Y-%m-%d  %H:%M}"
+  },
+  "cpu": {
+    "format": "CPU {usage}%",
+    "interval": 3
+  },
+  "memory": {
+    "format": "RAM {used:0.1f}/{total:0.1f}G",
+    "interval": 5
+  },
+  "battery": {
+    "format": "BAT {capacity}%"
+  },
+  "network": {
+    "format-wifi": "WiFi {ipaddr}",
+    "format-ethernet": "LAN {ipaddr}",
+    "format-disconnected": "Offline"
+  }
+}

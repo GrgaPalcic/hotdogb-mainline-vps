@@ -1,0 +1,2 @@
+waybar >/dev/null 2>&1 &
+foot -f 'DejaVu Sans Mono:size=12' >/dev/null 2>&1 &
