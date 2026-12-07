@@ -1,0 +1,42 @@
+diff --git a/drivers/clk/qcom/videocc-sm8150.c b/drivers/clk/qcom/videocc-sm8150.c
+index 3024f6fc8..b9a7dbe37 100644
+--- a/drivers/clk/qcom/videocc-sm8150.c
++++ b/drivers/clk/qcom/videocc-sm8150.c
+@@ -167,28 +167,34 @@ static struct clk_branch video_cc_mvsc_core_clk = {
+ 
+ static struct gdsc venus_gdsc = {
+ 	.gdscr = 0x814,
++	.cxcs = (unsigned int []){ 0x850 },
++	.cxc_count = 1,
+ 	.pd = {
+ 		.name = "venus_gdsc",
+ 	},
+-	.flags = 0,
++	.flags = RETAIN_FF_ENABLE,
+ 	.pwrsts = PWRSTS_OFF_ON,
+ };
+ 
+ static struct gdsc vcodec0_gdsc = {
+ 	.gdscr = 0x874,
++	.cxcs = (unsigned int []){ 0x890 },
++	.cxc_count = 1,
+ 	.pd = {
+ 		.name = "vcodec0_gdsc",
+ 	},
+-	.flags = HW_CTRL_TRIGGER,
++	.flags = HW_CTRL_TRIGGER | RETAIN_FF_ENABLE,
+ 	.pwrsts = PWRSTS_OFF_ON,
+ };
+ 
+ static struct gdsc vcodec1_gdsc = {
+ 	.gdscr = 0x8b4,
++	.cxcs = (unsigned int []){ 0x8d0 },
++	.cxc_count = 1,
+ 	.pd = {
+ 		.name = "vcodec1_gdsc",
+ 	},
+-	.flags = HW_CTRL_TRIGGER,
++	.flags = HW_CTRL_TRIGGER | RETAIN_FF_ENABLE,
+ 	.pwrsts = PWRSTS_OFF_ON,
+ };
+ static struct clk_regmap *video_cc_sm8150_clocks[] = {
