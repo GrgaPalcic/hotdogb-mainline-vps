@@ -13,7 +13,23 @@ CHARGE_CURRENT_UA="${CHARGE_CURRENT_UA:-1500000}"  # 1.5 A default (matches DTS)
 PAUSE_CURRENT_UA="${PAUSE_CURRENT_UA:-100000}"     # 100 mA suspended input limit
 POLL_SEC="${POLL_SEC:-30}"
 
-[ -r "$CONF" ] && . "$CONF" 2>/dev/null || true
+# Safe KEY=VALUE config parser (no arbitrary shell execution via `. "$CONF"`)
+if [ -r "$CONF" ]; then
+    while IFS='=' read -r k v; do
+        case "$k" in ''|'#'*) continue ;; esac
+        v="${v#\"}"; v="${v%\"}"; v="${v#\'}"; v="${v%\'}"
+        case "$v" in ''|*[!0-9]*) continue ;; esac
+        case "$k" in
+            LOW_PCT)           [ "$v" -ge 10 ] && [ "$v" -le 95 ] && LOW_PCT="$v" ;;
+            HIGH_PCT)          [ "$v" -ge 20 ] && [ "$v" -le 100 ] && HIGH_PCT="$v" ;;
+            MAX_TEMP_DC)       [ "$v" -ge 300 ] && [ "$v" -le 600 ] && MAX_TEMP_DC="$v" ;;
+            RESUME_TEMP_DC)    [ "$v" -ge 250 ] && [ "$v" -le 550 ] && RESUME_TEMP_DC="$v" ;;
+            CHARGE_CURRENT_UA) [ "$v" -ge 100000 ] && [ "$v" -le 3000000 ] && CHARGE_CURRENT_UA="$v" ;;
+            PAUSE_CURRENT_UA)  [ "$v" -ge 0 ] && [ "$v" -le 500000 ] && PAUSE_CURRENT_UA="$v" ;;
+            POLL_SEC)          [ "$v" -ge 5 ] && [ "$v" -le 300 ] && POLL_SEC="$v" ;;
+        esac
+    done < "$CONF"
+fi
 
 GAUGE="/sys/class/power_supply/bq27411-0"
 find_charger() {
@@ -42,31 +58,45 @@ log() {
 apply_charging() {
     want="$1" # 1=enable, 0=disable
     reason="$2"
-    [ "$LAST_STATE" = "$want" ] && return 0
-
     [ -d "$CHARGER" ] || CHARGER="$(find_charger)"
+
+    target_ua="$PAUSE_CURRENT_UA"
+    [ "$want" = "1" ] && target_ua="$CHARGE_CURRENT_UA"
+
+    # Reconcile against live SMB5 hardware limit every poll (handles USB unplug/replug resets!)
+    hw_drift=0
+    if [ -r "$CHARGER/input_current_limit" ]; then
+        read -r cur_icl < "$CHARGER/input_current_limit" 2>/dev/null || cur_icl=""
+        if is_int "$cur_icl" && [ "$cur_icl" != "$target_ua" ]; then
+            hw_drift=1
+        fi
+    fi
+
+    [ "$LAST_STATE" = "$want" ] && [ "$hw_drift" -eq 0 ] && return 0
+
     if [ -w "$CHARGER/status" ]; then
         if [ "$want" = "1" ]; then echo "Charging" > "$CHARGER/status" 2>/dev/null || true
         else echo "Unknown" > "$CHARGER/status" 2>/dev/null || true; fi
     fi
     if [ -w "$CHARGER/current_max" ]; then
-        if [ "$want" = "1" ]; then echo "$CHARGE_CURRENT_UA" > "$CHARGER/current_max" 2>/dev/null || true
-        else echo "$PAUSE_CURRENT_UA" > "$CHARGER/current_max" 2>/dev/null || true; fi
+        echo "$target_ua" > "$CHARGER/current_max" 2>/dev/null || true
     fi
     if [ -w "$CHARGER/charge_control_limit" ]; then
         if [ "$want" = "1" ]; then echo 0 > "$CHARGER/charge_control_limit" 2>/dev/null || true
         else echo 1 > "$CHARGER/charge_control_limit" 2>/dev/null || true; fi
     fi
     if [ -w "$CHARGER/input_current_limit" ]; then
-        if [ "$want" = "1" ]; then echo "$CHARGE_CURRENT_UA" > "$CHARGER/input_current_limit" 2>/dev/null || true
-        else echo "$PAUSE_CURRENT_UA" > "$CHARGER/input_current_limit" 2>/dev/null || true; fi
+        echo "$target_ua" > "$CHARGER/input_current_limit" 2>/dev/null || true
+    fi
+
+    if [ "$LAST_STATE" != "$want" ] || [ "$hw_drift" -eq 1 ]; then
+        if [ "$want" = "1" ]; then
+            log "Charging RESUMED (${target_ua} uA): $reason"
+        else
+            log "Charging PAUSED (${target_ua} uA): $reason"
+        fi
     fi
     LAST_STATE="$want"
-    if [ "$want" = "1" ]; then
-        log "Charging RESUMED (${CHARGE_CURRENT_UA} uA): $reason"
-    else
-        log "Charging PAUSED (${PAUSE_CURRENT_UA} uA): $reason"
-    fi
 }
 
 log "Starting charge guard: window=${LOW_PCT}%..${HIGH_PCT}%, max_temp=${MAX_TEMP_DC} dC, charge=${CHARGE_CURRENT_UA} uA"

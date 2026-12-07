@@ -14,8 +14,36 @@ set -u
 CONF_FILE="/etc/hotdogb-dash.conf"
 PID_FILE="/run/hotdogb-dp-session.pid"
 SEATD_PID_FILE="/run/hotdogb-dp-seatd.pid"
+OLED_BL_SAVE="/run/hotdogb-dp-oled-bl.saved"
 LOCK_DIR="/run/hotdogb-dp-session.lock"
 LOG_FILE="/var/log/hotdogb-dp-session.log"
+
+find_oled_bl() {
+    for b in /sys/class/backlight/*/brightness; do
+        [ -w "$b" ] && { echo "$b"; return 0; }
+    done
+    return 1
+}
+
+oled_apply_dock_mode() {
+    bl=$(find_oled_bl || true)
+    [ -n "$bl" ] || return 0
+    if [ "$DP_OLED_MODE" = "blank" ]; then
+        read -r cur < "$bl" 2>/dev/null || cur="256"
+        [ -n "$cur" ] && [ "$cur" != "0" ] && echo "$cur" > "$OLED_BL_SAVE"
+        echo 0 > "$bl" 2>/dev/null || true
+    fi
+}
+
+oled_restore_after_undock() {
+    bl=$(find_oled_bl || true)
+    [ -n "$bl" ] || return 0
+    if [ -r "$OLED_BL_SAVE" ]; then
+        read -r saved < "$OLED_BL_SAVE" 2>/dev/null || saved="256"
+        echo "${saved:-256}" > "$bl" 2>/dev/null || true
+        rm -f "$OLED_BL_SAVE"
+    fi
+}
 
 log() {
     logger -t hotdogb-dp-session "$*" 2>/dev/null || true
@@ -69,7 +97,11 @@ stop_session() {
         read -r pid < "$PID_FILE" 2>/dev/null || pid=""
         log "Stopping docked Wayland session (pid=$pid)..."
         kill -TERM "$pid" 2>/dev/null || true
-        sleep 1
+        i=0
+        while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 15 ]; do
+            sleep 0.2 2>/dev/null || sleep 1
+            i=$((i + 1))
+        done
         kill -KILL "$pid" 2>/dev/null || true
     fi
     rm -f "$PID_FILE"
@@ -80,7 +112,8 @@ stop_session() {
         rm -f "$SEATD_PID_FILE" /run/seatd.sock
     fi
 
-    # Return control to VT1 fbcon split dashboard/terminal
+    # Restore OLED backlight and return control to VT1 fbcon split dashboard/terminal
+    oled_restore_after_undock
     chvt 1 2>/dev/null || true
     if ! rc-service hotdogb-stats-screen status >/dev/null 2>&1; then
         rc-service hotdogb-stats-screen start >/dev/null 2>&1 || true
@@ -102,7 +135,7 @@ start_session() {
 
     # Start seatd strictly on-demand (zero standalone overhead!)
     if [ ! -S /run/seatd.sock ] && command -v seatd >/dev/null 2>&1; then
-        seatd -u root -g root -l silent >/dev/null 2>&1 &
+        setsid seatd -u root -g root -l silent >/dev/null 2>&1 </dev/null &
         echo "$!" > "$SEATD_PID_FILE"
         i=0
         while [ ! -S /run/seatd.sock ] && [ "$i" -lt 20 ]; do
@@ -130,8 +163,8 @@ start_session() {
             else
                 TERM_CMD="/bin/login"
             fi
-            # Use cage with DSI-1 optionally disabled via wlr-randr/swaymsg if available
-            CMD="cage -s -- foot -f 'monospace:size=14' -e $TERM_CMD"
+            CMD="cage -s -- foot -f 'DejaVu Sans Mono:size=14' -e $TERM_CMD"
+            WLR_RENDERER_ENV="export WLR_RENDERER=pixman"
         else
             log "Wayland stack (cage/foot) not installed; keeping fbcon on VT1"
             return 0
@@ -141,17 +174,34 @@ start_session() {
     log "Launching on-demand DP/HDMI Wayland session ($DP_SESSION) on $KMS_CARD (OLED=$DP_OLED_MODE)..."
     # Pause fbcon stats screen while DRM master is held by Wayland
     rc-service hotdogb-stats-screen stop >/dev/null 2>&1 || true
+    oled_apply_dock_mode
 
-    # Launch on VT7 cleanly via openvt
-    openvt -c 7 -s -f -- sh -c "
+    # Launch on VT7 cleanly with -w (wait) and record the actual compositor PID before exec
+    rm -f "$PID_FILE"
+    setsid openvt -c 7 -s -w -- sh -c "
+        echo \$\$ > '$PID_FILE'
         export XDG_RUNTIME_DIR='$XDG_RUNTIME_DIR'
         export WLR_DRM_DEVICES='$KMS_CARD'
         export WLR_LIBINPUT_NO_DEVICES=1
         export LIBSEAT_BACKEND=seatd
+        ${WLR_RENDERER_ENV:-:}
         export HOME=/root
         exec $CMD >> '$LOG_FILE' 2>&1
-    " &
-    echo "$!" > "$PID_FILE"
+    " </dev/null >/dev/null 2>&1 &
+
+    # Wait up to 3s for compositor PID file to appear and confirm process is alive
+    i=0
+    while [ ! -s "$PID_FILE" ] && [ "$i" -lt 30 ]; do
+        sleep 0.1 2>/dev/null || sleep 1
+        i=$((i + 1))
+    done
+    if is_running; then
+        log "Docked Wayland session running (pid=$(cat "$PID_FILE"))"
+    else
+        log "ERROR: Docked Wayland session exited immediately (see $LOG_FILE); restoring VT1"
+        stop_session
+        return 1
+    fi
 }
 
 # Serialize concurrent udev DRM change events

@@ -759,6 +759,9 @@
 			 <&gcc GCC_VIDEO_AXI0_CLK>;
 		clock-names = "core", "iface", "bus",
 			      "vcodec0_core", "vcodec0_bus";
+		resets = <&gcc GCC_VIDEO_AXI0_CLK_BCR>,
+			 <&videocc VIDEO_CC_MVSC_CORE_CLK_BCR>;
+		reset-names = "bus", "core";
 		iommus = <&apps_smmu 0x2300 0x60>;
 		memory-region = <&venus_mem>;
 		interconnects = <&mmss_noc MASTER_VIDEO_P0 0 &mc_virt SLAVE_EBI_CH0 0>,

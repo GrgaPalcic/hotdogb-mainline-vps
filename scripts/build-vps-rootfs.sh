@@ -53,9 +53,30 @@ tar -xzf "$ALPINE_TAR" -C "$ROOTFS"
 echo "=== [2/7] Fetching & verifying native x86_64 apk.static for fast QEMU-free aarch64 rootfs ==="
 APK_STATIC="$WORK/apk.static"
 if [ ! -x "$APK_STATIC" ]; then
+    command -v openssl >/dev/null 2>&1 || { echo "ERROR: openssl is required to verify Alpine RSA signatures!" >&2; exit 1; }
+    # Fetch official x86_64 Alpine signing keys from SHA-256 verified x86_64 minirootfs (aarch64 tarball lacks x86_64 pubkey)
+    X86_KEYS_DIR="$WORK/x86_64-apk-keys"
+    if [ ! -d "$X86_KEYS_DIR" ] || [ -z "$(ls -A "$X86_KEYS_DIR" 2>/dev/null)" ]; then
+        X86_YAML=$(curl -fsSL "https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/x86_64/latest-releases.yaml")
+        X86_LATEST=$(printf '%s\n' "$X86_YAML" | awk '/file: alpine-minirootfs-.*-x86_64.tar.gz/{print $2; exit}')
+        X86_SHA=$(printf '%s\n' "$X86_YAML" | awk -v f="$X86_LATEST" '$1=="file:" && $2==f {found=1} found && $1=="sha256:" {print $2; exit}')
+        [ -n "$X86_LATEST" ] && [ -n "$X86_SHA" ] || { echo "ERROR: Failed to parse x86_64 minirootfs metadata" >&2; exit 1; }
+        X86_TAR="$WORK/alpine-minirootfs-x86_64.tar.gz.tmp"
+        curl -fsSL "https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/x86_64/$X86_LATEST" -o "$X86_TAR"
+        X86_ACT=$(sha256sum "$X86_TAR" | awk '{print $1}')
+        if [ "$X86_ACT" != "$X86_SHA" ]; then
+            rm -f "$X86_TAR"
+            echo "ERROR: x86_64 minirootfs SHA-256 mismatch! Expected $X86_SHA, got $X86_ACT" >&2
+            exit 1
+        fi
+        mkdir -p "$X86_KEYS_DIR"
+        tar -xzf "$X86_TAR" -C "$X86_KEYS_DIR" --strip-components=4 ./etc/apk/keys
+        rm -f "$X86_TAR"
+        echo "Verified $X86_LATEST sha256=$X86_ACT (extracted x86_64 APK signing keys)"
+    fi
+
     curl -fsSL "https://dl-cdn.alpinelinux.org/alpine/v3.21/main/x86_64/APKINDEX.tar.gz" -o "$WORK/APKINDEX.tar.gz"
-    if command -v openssl >/dev/null 2>&1; then
-        python3 - "$WORK/APKINDEX.tar.gz" "$ROOTFS/etc/apk/keys" <<'PYVFY'
+    python3 - "$WORK/APKINDEX.tar.gz" "$X86_KEYS_DIR" <<'PYVFY'
 import os, subprocess, sys, tarfile, tempfile
 idx_path, keys_dir = sys.argv[1], sys.argv[2]
 data = open(idx_path, "rb").read()
@@ -82,7 +103,6 @@ with tempfile.TemporaryDirectory() as td:
         subprocess.run(["openssl", "dgst", "-sha1", "-verify", key_path, "-signature", sig_bin, pay_gz], check=True)
         print(f"Verified APKINDEX.tar.gz RSA signature with {key_name}")
 PYVFY
-    fi
     APK_META=$(tar -xzOf "$WORK/APKINDEX.tar.gz" APKINDEX 2>/dev/null | awk '
         /^$/ { if (p == "apk-tools-static") { print v, c; exit } p=""; v=""; c="" }
         /^P:/ { p=substr($0,3) }
@@ -94,24 +114,66 @@ PYVFY
     [ -n "$APK_PKG" ] && [ -n "$APK_CSUM" ] || { echo "ERROR: Could not locate apk-tools-static metadata in APKINDEX" >&2; exit 1; }
     echo "Downloading & verifying apk-tools-static-${APK_PKG}.apk ..."
     curl -fsSL "https://dl-cdn.alpinelinux.org/alpine/v3.21/main/x86_64/apk-tools-static-${APK_PKG}.apk" -o "$WORK/apk-tools-static.apk"
-    python3 - "$WORK/apk-tools-static.apk" "$APK_CSUM" <<'PYAPK'
-import base64, hashlib, sys
-apk_path, csum = sys.argv[1], sys.argv[2]
+    python3 - "$WORK/apk-tools-static.apk" "$APK_CSUM" "$X86_KEYS_DIR" "$APK_STATIC" <<'PYAPK'
+import base64, hashlib, io, os, stat, subprocess, sys, tarfile, tempfile
+apk_path, csum, keys_dir, out_bin = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 if not csum.startswith("Q1"):
     sys.exit(f"ERROR: Unsupported APKINDEX checksum format: {csum}")
-expected = base64.b64decode(csum[2:])
+expected_ctrl_sha1 = base64.b64decode(csum[2:])
 data = open(apk_path, "rb").read()
+# Split Alpine v2 APK into its 3 concatenated gzip streams: [sig, control, data]
 s1 = data.find(b"\x1f\x8b\x08", 3)
 s2 = data.find(b"\x1f\x8b\x08", s1 + 3) if s1 > 0 else -1
-ctrl_stream = data[s1:s2] if (s1 > 0 and s2 > 0) else data
-actual = hashlib.sha1(ctrl_stream).digest()
-if actual != expected:
-    sys.exit("ERROR: apk-tools-static.apk checksum mismatch against signed APKINDEX!")
-print("Verified apk-tools-static.apk against signed APKINDEX OK!")
+if s1 <= 0 or s2 <= 0:
+    sys.exit("ERROR: apk-tools-static.apk does not contain all 3 expected gzip streams (sig, ctrl, data)!")
+sig_stream, ctrl_stream, data_stream = data[:s1], data[s1:s2], data[s2:]
+
+# 1) Verify control stream SHA-1 matches C:Q1... in RSA-signed APKINDEX
+actual_ctrl_sha1 = hashlib.sha1(ctrl_stream).digest()
+if actual_ctrl_sha1 != expected_ctrl_sha1:
+    sys.exit("ERROR: apk-tools-static.apk control stream SHA-1 mismatch against signed APKINDEX!")
+
+# 2) Verify RSA signature on control stream as defense-in-depth
+with tempfile.TemporaryDirectory() as td:
+    sig_gz = os.path.join(td, "sig.tar.gz")
+    ctrl_gz = os.path.join(td, "ctrl.tar.gz")
+    open(sig_gz, "wb").write(sig_stream)
+    open(ctrl_gz, "wb").write(ctrl_stream)
+    with tarfile.open(sig_gz, "r:gz") as tf:
+        sigs = [m for m in tf.getmembers() if m.name.startswith(".SIGN.RSA.")]
+        if not sigs:
+            sys.exit("ERROR: No .SIGN.RSA signature in apk-tools-static.apk")
+        sig_m = sigs[0]
+        key_path = os.path.join(keys_dir, sig_m.name[len(".SIGN.RSA."):])
+        if not os.path.isfile(key_path):
+            sys.exit(f"ERROR: Missing trusted Alpine key {key_path}")
+        sig_bin = os.path.join(td, "sig.bin")
+        open(sig_bin, "wb").write(tf.extractfile(sig_m).read())
+        subprocess.run(["openssl", "dgst", "-sha1", "-verify", key_path, "-signature", sig_bin, ctrl_gz], check=True)
+
+# 3) Extract datahash (SHA-256 of stream 3) from verified .PKGINFO and verify data_stream!
+datahash = None
+with tarfile.open(fileobj=io.BytesIO(ctrl_stream), mode="r:gz") as ctf:
+    pkginfo = ctf.extractfile(".PKGINFO").read().decode("utf-8", "replace")
+    for line in pkginfo.splitlines():
+        if line.startswith("datahash = "):
+            datahash = line.split(" = ", 1)[1].strip()
+            break
+if not datahash or len(datahash) != 64:
+    sys.exit("ERROR: Missing or invalid datahash in .PKGINFO!")
+actual_data_sha256 = hashlib.sha256(data_stream).hexdigest()
+if actual_data_sha256 != datahash:
+    sys.exit(f"ERROR: apk-tools-static.apk data stream SHA-256 mismatch! Expected {datahash}, got {actual_data_sha256}")
+
+# 4) Extract sbin/apk.static directly from verified data_stream
+with tarfile.open(fileobj=io.BytesIO(data_stream), mode="r:gz") as dtf:
+    member = dtf.extractfile("sbin/apk.static")
+    if member is None:
+        sys.exit("ERROR: sbin/apk.static not found in verified data stream!")
+    open(out_bin, "wb").write(member.read())
+os.chmod(out_bin, 0o755)
+print(f"Verified apk-tools-static.apk (RSA + ctrl SHA-1 + data SHA-256={actual_data_sha256[:16]}...) OK!")
 PYAPK
-    tar -xzf "$WORK/apk-tools-static.apk" -C "$WORK" sbin/apk.static
-    mv "$WORK/sbin/apk.static" "$APK_STATIC"
-    chmod +x "$APK_STATIC"
 fi
 
 cat > "$ROOTFS/etc/apk/repositories" <<'EOF'
@@ -145,7 +207,7 @@ echo "=== [3/7] Installing production VPS + Qualcomm SM8150 packages via apk.sta
     docker docker-cli docker-cli-compose docker-openrc \
     qbootctl qbootctl-openrc \
     bluez bluez-openrc bluez-btmgmt \
-    seatd cage foot \
+    seatd cage foot font-dejavu mesa-dri-gallium \
     linux-firmware-ath10k \
     rmtfs@edge tqftpserv@edge
 
@@ -235,13 +297,13 @@ for f in hotdogb-charge-guard.sh hotdogb-thermal-cap.sh hotdogb-bt-init.sh hotdo
     chmod 755 "$ROOTFS/usr/local/bin/$f"
 done
 
-# On-demand udev DRM hotplug rule (#29): zero overhead standalone, auto-starts Wayland when DP/HDMI monitor connects
+# On-demand udev DRM hotplug rule (#29): zero overhead standalone, detached setsid launch when DP/HDMI connects
 mkdir -p "$ROOTFS/etc/udev/rules.d"
 cat > "$ROOTFS/etc/udev/rules.d/99-hotdogb-dp-hotplug.rules" <<'UDEVEOF'
-ACTION=="change", SUBSYSTEM=="drm", ENV{HOTPLUG}=="1", RUN+="/bin/sh -c '/usr/local/bin/hotdogb-dp-session.sh sync >/dev/null 2>&1 &'"
+ACTION=="change", SUBSYSTEM=="drm", ENV{HOTPLUG}=="1", RUN+="/bin/sh -c 'setsid /usr/local/bin/hotdogb-dp-session.sh sync </dev/null >/dev/null 2>&1 &'"
 UDEVEOF
 
-# Hardened Wi-Fi setup helper (#23): umask 077, hidden passphrase prompt, strips plaintext #psk comment
+# Hardened Wi-Fi setup helper (#23): umask 077, hidden prompt, passes PSK over stdin (zero /proc/*/cmdline leak), strips #psk comment
 cat > "$ROOTFS/usr/local/bin/hotdogb-wifi-setup" <<'EOF'
 #!/bin/sh
 set -eu
@@ -268,7 +330,7 @@ ctrl_interface=/var/run/wpa_supplicant
 update_config=1
 country=US
 WEOF
-wpa_passphrase "$SSID" "$PSK" | grep -v '^[[:space:]]*#psk=' >> "$tmp"
+printf '%s\n' "$PSK" | wpa_passphrase "$SSID" | grep -v '^[[:space:]]*#psk=' >> "$tmp"
 chmod 600 "$tmp"
 mv -f "$tmp" /etc/wpa_supplicant/wpa_supplicant.conf
 rc-service hotdogb-wifi restart || true
@@ -348,15 +410,19 @@ start() {
         fi
     fi
     BT_DEV=$(find_part_by_name bluetooth_b || find_part_by_name bluetooth_a || true)
-    if [ ! -f /lib/firmware/qca/crbtfw21.tlv ] && [ -n "$BT_DEV" ] && [ -b "$BT_DEV" ]; then
+    if [ -n "$BT_DEV" ] && [ -b "$BT_DEV" ] && {
+        [ ! -f /lib/firmware/qca/crbtfw21.tlv ] || [ ! -f /lib/firmware/qca/crnv21.bin ]
+    }; then
         mkdir -p /mnt/bt_ro /lib/firmware/qca
         if mount -o ro "$BT_DEV" /mnt/bt_ro 2>/dev/null; then
             cp -f /mnt/bt_ro/image/cr* /lib/firmware/qca/ 2>/dev/null || true
             umount /mnt/bt_ro 2>/dev/null || true
         fi
     fi
-    if [ ! -f /lib/firmware/qcom/a640_gmu.bin ] && command -v python3 >/dev/null 2>&1; then
-        python3 - <<'PYFW' >/dev/null 2>&1 || true
+    if command -v python3 >/dev/null 2>&1 && {
+        [ ! -f /lib/firmware/qcom/a630_sqe.fw ] || [ ! -f /lib/firmware/qcom/a640_gmu.bin ] || [ ! -f "$FW_DST/a640_zap.mdt" ]
+    }; then
+        python3 - <<'PYFW' >>/var/log/hotdogb-firstboot.log 2>&1 || ewarn "GPU firmware extraction from super/vendor failed (see /var/log/hotdogb-firstboot.log)"
 import os, struct, subprocess, shutil
 super_dev = None
 for name in os.listdir("/sys/class/block"):
@@ -634,33 +700,49 @@ mkdir -p "$ROOTFS/etc/sysctl.d"
 cat > "$ROOTFS/etc/sysctl.d/10-vps-hardening.conf" <<'EOF'
 kernel.kptr_restrict = 1
 kernel.dmesg_restrict = 1
+net.ipv4.conf.all.rp_filter = 1
 vm.swappiness = 10
 EOF
 
 # Hardened Docker-safe nftables firewall (#13):
+# - Trusted local/mesh admin interfaces (lo, usb0, tailscale0) are accepted BEFORE WAN rate-limits
+#   so an external SYN flood on wlan0/eth0 cannot DoS admin SSH over USB or Tailscale.
+# - External SSH uses per-source-IP dynamic rate limiting (IPv4 & IPv6).
+# - Forward chain uses default-drop policy with explicit Docker/Tailscale/USB allowances.
 cat > "$ROOTFS/etc/nftables.nft" <<'EOF'
 #!/usr/sbin/nft -f
 table inet vps_filter
 delete table inet vps_filter
 
 table inet vps_filter {
+    set ssh_rl_v4 {
+        type ipv4_addr
+        size 4096
+        flags dynamic,timeout
+        timeout 5m
+    }
+    set ssh_rl_v6 {
+        type ipv6_addr
+        size 4096
+        flags dynamic,timeout
+        timeout 5m
+    }
     chain input {
         type filter hook input priority 0; policy drop;
         iifname "lo" accept
         ct state invalid drop
         ct state established,related accept
+        iifname { "usb0", "tailscale0" } accept
         ip protocol icmp limit rate 20/second accept
         ip6 nexthdr icmpv6 limit rate 20/second accept
-        tcp dport 22 ct state new limit rate 10/minute burst 15 packets accept
-        iifname "usb0" udp dport { 67, 68 } accept
-        iifname "tailscale0" accept
+        tcp dport 22 ct state new add @ssh_rl_v4 { ip saddr limit rate 10/minute burst 15 packets } accept
+        tcp dport 22 ct state new add @ssh_rl_v6 { ip6 saddr limit rate 10/minute burst 15 packets } accept
     }
     chain forward {
-        type filter hook forward priority -5; policy accept;
+        type filter hook forward priority -5; policy drop;
         ct state invalid drop
         ct state established,related accept
         iifname { "docker0", "br-*", "tailscale0", "usb0" } accept
-        iifname { "wlan0", "eth0" } oifname { "docker0", "br-*" } drop
     }
     chain output {
         type filter hook output priority 0; policy accept;
@@ -741,12 +823,15 @@ WEOF
 chmod 755 "$ROOTFS/etc/init.d/hotdogb-watchdog"
 
 # Health-gated A/B slot commit (#12 hardened):
+# Uses `after` (not `need`) for sshd/usb-gadget so if sshd fails on an uncommitted staging
+# slot, qbootctl STILL runs, detects the failure, disarms watchdog, and triggers A/B rollback!
 cat > "$ROOTFS/etc/init.d/qbootctl" <<'QEOF'
 #!/sbin/openrc-run
 description="Health-gated Android A/B slot commit via qbootctl"
 
 depend() {
-    need localmount hotdogb-usb-gadget sshd
+    need localmount
+    after hotdogb-usb-gadget sshd
 }
 
 is_slot_uncommitted() {
@@ -878,8 +963,9 @@ grep -q "^sshd:" "$ROOTFS/etc/passwd" || echo "sshd:x:22:22:sshd:/dev/null:/sbin
 grep -q "^sshd:" "$ROOTFS/etc/group" || echo "sshd:x:22:" >> "$ROOTFS/etc/group"
 grep -q "^dnsmasq:" "$ROOTFS/etc/passwd" || echo "dnsmasq:x:101:101:dnsmasq:/var/empty:/sbin/nologin" >> "$ROOTFS/etc/passwd"
 grep -q "^dnsmasq:" "$ROOTFS/etc/group" || echo "dnsmasq:x:101:" >> "$ROOTFS/etc/group"
-grep -q "^messagebus:" "$ROOTFS/etc/passwd" || echo "messagebus:x:103:103:messagebus:/dev/null:/sbin/nologin" >> "$ROOTFS/etc/passwd"
+grep -q "^messagebus:" "$ROOTFS/etc/passwd" || echo "messagebus:x:100:103:messagebus:/dev/null:/sbin/nologin" >> "$ROOTFS/etc/passwd"
 grep -q "^messagebus:" "$ROOTFS/etc/group" || echo "messagebus:x:103:" >> "$ROOTFS/etc/group"
+grep -q "^seat:" "$ROOTFS/etc/group" || echo "seat:x:104:root" >> "$ROOTFS/etc/group"
 grep -q "^dhcpcd:" "$ROOTFS/etc/passwd" || echo "dhcpcd:x:105:105:dhcpcd:/var/lib/dhcpcd:/sbin/nologin" >> "$ROOTFS/etc/passwd"
 grep -q "^dhcpcd:" "$ROOTFS/etc/group" || echo "dhcpcd:x:105:" >> "$ROOTFS/etc/group"
 grep -q "^ntp:" "$ROOTFS/etc/passwd" || echo "ntp:x:123:123:NTP:/var/empty:/sbin/nologin" >> "$ROOTFS/etc/passwd"
@@ -889,11 +975,6 @@ grep -q "^chrony:" "$ROOTFS/etc/group" || echo "chrony:x:124:" >> "$ROOTFS/etc/g
 chown 105:105 "$ROOTFS/var/lib/dhcpcd" 2>/dev/null || true
 chown 124:124 "$ROOTFS/var/lib/chrony" 2>/dev/null || true
 
-# Also trigger first-boot update-ca-certificates & busybox applet links cleanly on real aarch64 CPU
-cat >> "$ROOTFS/etc/init.d/hotdogb-firstboot" <<'FBEOF'
-
-# Note: busybox --install -s and update-ca-certificates run on first boot if needed
-FBEOF
 rm -rf "$ROOTFS/var/cache/apk/"*
 
 echo "=== [7/7] Packing sparse ext4 rootfs image (LABEL=hotdogb_vps) ==="
