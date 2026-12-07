@@ -79,12 +79,17 @@ hotdogb-wifi-setup "<YOUR_SSID>" "<YOUR_PASSWORD>"
 ip -4 addr show wlan0
 ```
 
-### Dynamic 90 Hz 1080×2400 OLED Dashboard, Hardware Dimming & True DPMS (`hotdogb-dash`)
-The dashboard hot-reloads `/etc/hotdogb-dash.conf` live without restarts and uses true MIPI DSI DPMS power-off (`/sys/class/graphics/fb0/blank`) on sleep to drop idle power draw to **0.63 W**:
+### Split-Screen 90 Hz OLED / External DP-HDMI Console & Dashboard (`hotdogb-dash`)
+`/dev/tty1` runs a dedicated `tmux` split-screen session (`hotdogb-console.sh`) across both the built-in 90 Hz OLED and any connected USB-C DisplayPort/HDMI monitor: **top pane** = live VPS stats dashboard, **bottom pane** = focused interactive root shell ready for any **USB-C or Bluetooth keyboard** (typing wakes the screen automatically and keeps DP/HDMI monitors awake!).
 ```sh
+hotdogb-dash mode split          # Top dashboard + Bottom interactive terminal (default)
+hotdogb-dash mode dash           # Full-screen dashboard only
+hotdogb-dash mode term           # Full-screen interactive terminal only
+hotdogb-dash attach              # Mirror/control the live on-screen console over SSH
+hotdogb-dash displays            # Show DRM connectors (DSI-1 / DP-1), fb0, and USB/BT keyboards
 hotdogb-dash page 1              # 0:Overview  1:Docker  2:Network  3:Power/A-B
 hotdogb-dash brightness 160      # Set hardware OLED backlight (0..1023)
-hotdogb-dash sleep               # True DSI DPMS sleep (~0.63 W); tap or Power/Vol wakes
+hotdogb-dash sleep               # True DSI DPMS sleep (~0.63 W); tap, Power/Vol, or any key wakes
 hotdogb-dash wake 0              # Wake OLED to page 0
 hotdogb-dash timeout 120         # Set auto OLED sleep timeout in seconds (0 = always on)
 hotdogb-dash title "Homelab-7T"  # Update dashboard header live
@@ -160,6 +165,7 @@ See [docs/MAINLINE-VPS-GUIDE.md](docs/MAINLINE-VPS-GUIDE.md) for the complete en
 ├── rootfs-overlay/usr/local/bin/
 │   ├── hotdogb-bt-init.sh            # WCN3990 Bluetooth 5.1 deterministic BD_ADDR initializer
 │   ├── hotdogb-charge-guard.sh       # 24/7 50–60% + 45 °C battery protection daemon
+│   ├── hotdogb-console.sh            # Split-screen OLED/DP tmux console (top dash + bottom terminal)
 │   ├── hotdogb-thermal-cap.sh        # 4-tier TSENS CPU + battery thermal frequency cap daemon
 │   ├── hotdogb-stats-screen.sh       # Dynamic 90 Hz 1080×2400 OLED VPS stats dashboard + true DPMS sleep
 │   ├── hotdogb-touch-ctrl.py         # Synaptics S3706A touch + Vol/Power + OLED auto-sleep controller

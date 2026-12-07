@@ -163,9 +163,9 @@ EOF
 mkdir -p "$ROOTFS/var/lib/misc"
 chown 101:101 "$ROOTFS/var/lib/misc" 2>/dev/null || true
 
-# Copy charge-guard, thermal-cap, BT init, stats screen, touch controller, dash CLI, and board BDF packer
+# Copy charge-guard, thermal-cap, BT init, split console, stats screen, touch/kbd wake, dash CLI, and board BDF packer
 mkdir -p "$ROOTFS/usr/local/bin"
-for f in hotdogb-charge-guard.sh hotdogb-thermal-cap.sh hotdogb-bt-init.sh hotdogb-stats-screen.sh hotdogb-touch-ctrl.py hotdogb-dash hotdogb-prepare-board.py; do
+for f in hotdogb-charge-guard.sh hotdogb-thermal-cap.sh hotdogb-bt-init.sh hotdogb-console.sh hotdogb-stats-screen.sh hotdogb-touch-ctrl.py hotdogb-dash hotdogb-prepare-board.py; do
     sed 's/\r$//' "$PORT_DIR/rootfs-overlay/usr/local/bin/$f" > "$ROOTFS/usr/local/bin/$f"
     chmod 755 "$ROOTFS/usr/local/bin/$f"
 done
@@ -435,11 +435,12 @@ depend() {
 EOF
 chmod 755 "$ROOTFS/etc/init.d/hotdogb-charge-guard"
 
-# OpenRC service 5: hotdogb-stats-screen (1080x2400 live dashboard + S3706A touch)
+# OpenRC service 5: hotdogb-stats-screen (Split-screen OLED/DP dashboard + interactive USB/BT keyboard terminal)
 cat > "$ROOTFS/etc/init.d/hotdogb-stats-screen" <<'EOF'
 #!/sbin/openrc-run
-description="OnePlus 7T 1080x2400 live VPS stats dashboard + S3706A touch"
-command="/usr/local/bin/hotdogb-stats-screen.sh"
+description="OnePlus 7T Split-Screen OLED/DP VPS Dashboard + Interactive Keyboard Terminal"
+command="/usr/bin/openvt"
+command_args="-c 1 -s -f -w -- /usr/local/bin/hotdogb-console.sh"
 command_background="yes"
 pidfile="/run/hotdogb-stats-screen.pid"
 output_log="/var/log/hotdogb-stats-screen.log"
@@ -447,6 +448,10 @@ error_log="/var/log/hotdogb-stats-screen.log"
 
 depend() {
     need localmount hotdogb-usb-gadget
+}
+
+stop_post() {
+    tmux -L hotdogb kill-server >/dev/null 2>&1 || true
 }
 EOF
 chmod 755 "$ROOTFS/etc/init.d/hotdogb-stats-screen"
@@ -471,8 +476,8 @@ sed -i 's|^tty1::|#tty1::|' "$ROOTFS/etc/inittab"
 sed -i '/ttyGS0/d' "$ROOTFS/etc/inittab"
 sed -i '1i ::sysinit:/usr/local/bin/hotdogb-early-shell.sh' "$ROOTFS/etc/inittab"
 
-# Ensure Docker bridge/NAT, firewall, S3706A touch, native DPU/DSI/DP + Adreno 640, and WCN3990 BT modules load cleanly at boot
-for m in bridge br_netfilter nf_conntrack nft_ct nf_nat nft_masq nft_compat xt_MASQUERADE xt_addrtype xt_conntrack gpi rmi_core rmi_i2c dispcc-sm8250 qcom-refgen-regulator panel-samsung-sofef03f msm typec_displayport hci_uart; do
+# Ensure Docker bridge/NAT, firewall, S3706A touch, native DPU/DSI/DP + Adreno 640, WCN3990 BT, and USB/BT HID keyboard modules load cleanly at boot
+for m in bridge br_netfilter nf_conntrack nft_ct nf_nat nft_masq nft_compat xt_MASQUERADE xt_addrtype xt_conntrack gpi rmi_core rmi_i2c dispcc-sm8250 qcom-refgen-regulator panel-samsung-sofef03f msm typec_displayport hci_uart usbhid hid-generic hidp; do
     grep -qx "$m" "$ROOTFS/etc/modules" || echo "$m" >> "$ROOTFS/etc/modules"
 done
 mkdir -p "$ROOTFS/etc/modprobe.d"

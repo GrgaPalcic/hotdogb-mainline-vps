@@ -1,34 +1,92 @@
 #!/bin/sh
-# Runtime CLI for the OnePlus 7T 1080x2400 OLED VPS Dashboard
+# Runtime CLI for the OnePlus 7T 1080x2400 OLED + External DP/HDMI Split Console & Dashboard
 set -eu
 CONF="/etc/hotdogb-dash.conf"
 PAGE="/run/hotdogb-dash-page"
-[ -f "$CONF" ] || printf 'DASH_TITLE="OnePlus 7T (hotdogb) - Linux 7.0 VPS"\nREFRESH_SEC=3\nIDLE_SLEEP_SEC=60\nCUSTOM_SCRIPT=""\n' > "$CONF"
+[ -f "$CONF" ] || cat > "$CONF" <<'CEOF'
+DASH_TITLE="OnePlus 7T (hotdogb) - Linux 7.0 VPS"
+DASH_MODE="split"
+TERM_AUTOLOGIN=1
+KEEP_AWAKE_ON_DP=1
+REFRESH_SEC=3
+IDLE_SLEEP_SEC=60
+CUSTOM_SCRIPT=""
+CEOF
+
+set_conf() {
+    key="$1"
+    val="$2"
+    if grep -q "^${key}=" "$CONF"; then
+        sed -i "s|^${key}=.*|${key}=${val}|" "$CONF"
+    else
+        echo "${key}=${val}" >> "$CONF"
+    fi
+}
 
 case "${1:-help}" in
   page)    echo "${2:-0}" > "$PAGE"; echo "Switched dashboard to page ${2:-0}" ;;
-  sleep)   echo "blank" > "$PAGE"; echo "OLED screen sleeping (pure black). Tap screen or run 'hotdogb-dash wake' to wake." ;;
-  wake)    echo "${2:-0}" > "$PAGE"; echo "OLED screen awake (page ${2:-0})" ;;
+  sleep)   echo "blank" > "$PAGE"; echo "Display sleeping (DPMS off). Tap screen, press any USB/BT key, or run 'hotdogb-dash wake' to wake." ;;
+  wake)    echo "${2:-0}" > "$PAGE"; echo "Display awake (page ${2:-0})" ;;
+  mode)
+    m="${2:-split}"
+    case "$m" in
+      split|dash|term)
+        set_conf DASH_MODE "\"$m\""
+        rc-service hotdogb-stats-screen restart >/dev/null 2>&1 || true
+        echo "Switched console mode -> $m (split=top dash + bottom terminal, dash=full dashboard, term=full terminal)"
+        ;;
+      *)
+        echo "Invalid mode '$m'. Use: split | dash | term" >&2
+        exit 2
+        ;;
+    esac
+    ;;
+  attach)
+    exec tmux -L hotdogb attach-session -t main
+    ;;
+  displays)
+    echo "=== DRM Connectors ==="
+    for f in /sys/class/drm/card*-*/status; do
+      [ -r "$f" ] || continue
+      c=$(basename "$(dirname "$f")")
+      en=$(cat "$(dirname "$f")/enabled" 2>/dev/null || echo "?")
+      echo "  $c : status=$(cat "$f") enabled=$en"
+    done
+    echo "=== Framebuffer & tty1 ==="
+    echo "  fb0  : $(cat /sys/class/graphics/fb0/virtual_size 2>/dev/null || echo '?') blank=$(cat /sys/class/graphics/fb0/blank 2>/dev/null || echo '?')"
+    echo "  tty1 : $(stty -F /dev/tty1 size 2>/dev/null || echo '?') (rows cols)"
+    echo "=== USB-C DP Alt-Mode ==="
+    for p in /sys/class/typec/port0/port0.*; do
+      [ -d "$p" ] && echo "  $(basename "$p"): svid=$(cat "$p/svid" 2>/dev/null) vdo=$(cat "$p/vdo" 2>/dev/null) active=$(cat "$p/active" 2>/dev/null)"
+    done
+    echo "=== Input / Keyboards ==="
+    for d in /sys/class/input/event*/device/name; do
+      [ -r "$d" ] && echo "  $(basename "$(dirname "$(dirname "$d")")"): $(cat "$d")"
+    done
+    ;;
+  dp-awake)
+    val="${2:-1}"
+    set_conf KEEP_AWAKE_ON_DP "$val"
+    echo "Updated KEEP_AWAKE_ON_DP=$val (1=keep monitor awake when DP/HDMI connected)"
+    ;;
   timeout)
     val="${2:-60}"
-    sed -i "s/^IDLE_SLEEP_SEC=.*/IDLE_SLEEP_SEC=$val/" "$CONF"
-    grep -q "^IDLE_SLEEP_SEC=" "$CONF" || echo "IDLE_SLEEP_SEC=$val" >> "$CONF"
+    set_conf IDLE_SLEEP_SEC "$val"
     echo "Updated IDLE_SLEEP_SEC=$val (live, no restart needed; 0=always on)"
     ;;
   refresh)
     val="${2:-3}"
-    sed -i "s/^REFRESH_SEC=.*/REFRESH_SEC=$val/" "$CONF"
-    grep -q "^REFRESH_SEC=" "$CONF" || echo "REFRESH_SEC=$val" >> "$CONF"
+    set_conf REFRESH_SEC "$val"
     echo "Updated REFRESH_SEC=$val"
     ;;
   title)
     shift
-    sed -i "s|^DASH_TITLE=.*|DASH_TITLE=\"$*\"|" "$CONF"
+    set_conf DASH_TITLE "\"$*\""
     echo "Updated DASH_TITLE=\"$*\""
     ;;
   custom)
     val="${2:-}"
-    sed -i "s|^CUSTOM_SCRIPT=.*|CUSTOM_SCRIPT=\"$val\"|" "$CONF"
+    set_conf CUSTOM_SCRIPT "\"$val\""
     echo "Updated CUSTOM_SCRIPT=\"$val\""
     ;;
   brightness)
@@ -49,6 +107,6 @@ case "${1:-help}" in
     cat "$CONF"
     ;;
   *)
-    echo "Usage: hotdogb-dash {page 0..3 | sleep | wake | brightness <0..1023> | timeout <sec|0> | refresh <sec> | title <text> | custom <script|''> | status}"
+    echo "Usage: hotdogb-dash {mode split|dash|term | attach | displays | page 0..3 | sleep | wake | brightness <0..1023> | timeout <sec|0> | dp-awake 1|0 | refresh <sec> | title <text> | custom <script|''> | status}"
     ;;
 esac
