@@ -14,7 +14,7 @@ DASH_TITLE="OnePlus 7T (hotdogb) - Linux 7.0 VPS"
 DASH_MODE="split"
 TERM_AUTOLOGIN=0
 KEEP_AWAKE_ON_DP=1
-DP_SESSION="terminal"
+DP_SESSION="xfce"
 DP_OLED_MODE="blank"
 REFRESH_SEC=3
 IDLE_SLEEP_SEC=60
@@ -122,13 +122,13 @@ case "${1:-help}" in
     esac
     ;;
   dp-session)
-    val="${2:-terminal}"
+    val="${2:-xfce}"
     case "$val" in
-      terminal|sway|labwc|none)
+      xfce|labwc|sway|terminal|none)
         set_conf DP_SESSION "$val" 1
-        echo "Updated DP_SESSION=\"$val\" (on-demand Wayland/DRM session when DP/HDMI monitor connects)"
+        echo "Updated DP_SESSION=\"$val\" (on-demand desktop session when DP/HDMI monitor connects)"
         ;;
-      *) echo "Invalid dp-session '$val'. Use: terminal | sway | labwc | none" >&2; exit 2 ;;
+      *) echo "Invalid dp-session '$val'. Use: xfce | labwc | sway | terminal | none" >&2; exit 2 ;;
     esac
     ;;
   dp-oled)
@@ -228,6 +228,6 @@ case "${1:-help}" in
     cat "$CONF"
     ;;
   *)
-    echo "Usage: hotdogb-dash {mode split|dash|term | autologin 0|1 | dp-session terminal|sway|labwc|none | dp-oled blank|dash | attach | displays | page 0..3 | sleep | wake | brightness <0..1023> | timeout <sec|0> | dp-awake 1|0 | refresh <1..300> | title <text> | custom <abs-path|''> | status}"
+    echo "Usage: hotdogb-dash {mode split|dash|term | autologin 0|1 | dp-session xfce|labwc|sway|terminal|none | dp-oled blank|dash | attach | displays | page 0..3 | sleep | wake | brightness <0..1023> | timeout <sec|0> | dp-awake 1|0 | refresh <1..300> | title <text> | custom <abs-path|''> | status}"
     ;;
 esac

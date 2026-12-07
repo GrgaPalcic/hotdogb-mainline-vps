@@ -1,13 +1,15 @@
 #!/bin/sh
-# OnePlus 7T (hotdogb) On-Demand External DP/HDMI DRM/Wayland Session Handler (#29)
+# OnePlus 7T (hotdogb) On-Demand External DP/HDMI Desktop Session Handler (#29)
 # Triggered automatically by udev on DRM_HOTPLUG (or manually via `hotdogb-dp-session.sh start|stop|sync`).
 #
 # Architecture:
-#   - Standalone (DP disconnected): ZERO Wayland compositor / seatd overhead (~0.63 W idle VPS).
-#   - Docked (DP connected): Launches seatd + lightweight Wayland session on VT7 (pixman for
-#     cage+foot terminal, optional sway/labwc for full DE) driving the external monitor at native
-#     resolution while blanking the phone OLED backlight (DP_OLED_MODE=blank|dash).
-#   - Unplugged: Tears down Wayland + seatd cleanly and hands VT1 back to hotdogb-stats-screen.
+#   - Standalone (DP disconnected): ZERO desktop / Xorg / Wayland / seatd overhead (~0.63 W idle VPS).
+#   - Docked (DP connected): Launches the configured desktop on VT7 inside a dedicated cgroup v2
+#     (`/sys/fs/cgroup/hotdogb-dp-session`) driving the external monitor at native resolution while
+#     blanking the phone OLED (DP_OLED_MODE=blank|dash). Default: XFCE4 on Xorg (`DP_SESSION=xfce`).
+#   - Unplugged: Gracefully stops then atomically `cgroup.kill`s every desktop child (`Xorg`,
+#     `xfce4-session`, `xfwm4`, `xfdesktop`, `tumblerd`, `dbus-daemon`, apps) so 100% of desktop RAM
+#     is freed immediately, then hands VT1 back to `hotdogb-stats-screen`.
 
 set -u
 
@@ -17,6 +19,7 @@ SEATD_PID_FILE="/run/hotdogb-dp-seatd.pid"
 OLED_BL_SAVE="/run/hotdogb-dp-oled-bl.saved"
 LOCK_DIR="/run/hotdogb-dp-session.lock"
 LOG_FILE="/var/log/hotdogb-dp-session.log"
+CGROUP_DIR="/sys/fs/cgroup/hotdogb-dp-session"
 
 find_oled_bl() {
     for b in /sys/class/backlight/*/brightness; do
@@ -51,7 +54,7 @@ log() {
 }
 
 # Safe KEY=VALUE parse
-DP_SESSION="labwc"
+DP_SESSION="xfce"
 DP_OLED_MODE="blank"
 TERM_AUTOLOGIN=0
 if [ -r "$CONF_FILE" ]; then
@@ -59,7 +62,7 @@ if [ -r "$CONF_FILE" ]; then
         case "$k" in ''|'#'*) continue ;; esac
         v="${v#\"}"; v="${v%\"}"; v="${v#\'}"; v="${v%\'}"
         case "$k" in
-            DP_SESSION)     case "$v" in terminal|sway|labwc|none) DP_SESSION="$v" ;; esac ;;
+            DP_SESSION)     case "$v" in xfce|labwc|sway|terminal|none) DP_SESSION="$v" ;; esac ;;
             DP_OLED_MODE)   case "$v" in blank|dash) DP_OLED_MODE="$v" ;; esac ;;
             TERM_AUTOLOGIN) case "$v" in 0|1) TERM_AUTOLOGIN="$v" ;; esac ;;
         esac
@@ -86,34 +89,68 @@ find_kms_card() {
     echo "/dev/dri/card1"
 }
 
+cgroup_has_procs() {
+    [ -r "$CGROUP_DIR/cgroup.procs" ] && [ -s "$CGROUP_DIR/cgroup.procs" ]
+}
+
 is_running() {
-    [ -r "$PID_FILE" ] || return 1
-    read -r pid < "$PID_FILE" 2>/dev/null || return 1
-    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+    if [ -r "$PID_FILE" ]; then
+        read -r pid < "$PID_FILE" 2>/dev/null || pid=""
+        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+            return 0
+        fi
+    fi
+    cgroup_has_procs
 }
 
 stop_session() {
-    if is_running; then
-        read -r pid < "$PID_FILE" 2>/dev/null || pid=""
+    if is_running || [ -d "$CGROUP_DIR" ]; then
+        pid=""
         pgrp=""
-        if [ -r "/proc/$pid/stat" ]; then
-            pgrp=$(sed 's/.*) //' "/proc/$pid/stat" 2>/dev/null | awk '{print $3}')
+        if [ -r "$PID_FILE" ]; then
+            read -r pid < "$PID_FILE" 2>/dev/null || pid=""
+            if [ -n "$pid" ] && [ -r "/proc/$pid/stat" ]; then
+                pgrp=$(sed 's/.*) //' "/proc/$pid/stat" 2>/dev/null | awk '{print $3}')
+            fi
         fi
-        log "Stopping docked Wayland session (pid=$pid, pgid=${pgrp:-none})..."
-        # Signal entire process group so compositor, waybar, apps, and private dbus-daemon all exit
+        log "Stopping docked desktop session (pid=${pid:-none}, pgid=${pgrp:-none})..."
+
+        # Graceful SIGTERM first so XFCE/apps flush state cleanly
+        if [ -r "$CGROUP_DIR/cgroup.procs" ]; then
+            while read -r cpid; do
+                [ -n "$cpid" ] && [ "$cpid" != "$$" ] && kill -TERM "$cpid" 2>/dev/null || true
+            done < "$CGROUP_DIR/cgroup.procs"
+        fi
         if [ -n "$pgrp" ] && [ "$pgrp" -gt 1 ] 2>/dev/null && [ "$pgrp" != "$$" ]; then
             kill -TERM -- "-$pgrp" 2>/dev/null || true
         fi
-        kill -TERM "$pid" 2>/dev/null || true
+        [ -n "$pid" ] && kill -TERM "$pid" 2>/dev/null || true
+
         i=0
-        while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 15 ]; do
+        while is_running && [ "$i" -lt 15 ]; do
             sleep 0.2 2>/dev/null || sleep 1
             i=$((i + 1))
         done
+
+        # Atomic cgroup v2 kill guarantees 0 leftover daemons (tumblerd, xfconfd, dbus, at-spi, Xorg)
+        if [ -w "$CGROUP_DIR/cgroup.kill" ]; then
+            echo 1 > "$CGROUP_DIR/cgroup.kill" 2>/dev/null || true
+        elif [ -r "$CGROUP_DIR/cgroup.procs" ]; then
+            while read -r cpid; do
+                [ -n "$cpid" ] && [ "$cpid" != "$$" ] && kill -KILL "$cpid" 2>/dev/null || true
+            done < "$CGROUP_DIR/cgroup.procs"
+        fi
         if [ -n "$pgrp" ] && [ "$pgrp" -gt 1 ] 2>/dev/null && [ "$pgrp" != "$$" ]; then
             kill -KILL -- "-$pgrp" 2>/dev/null || true
         fi
-        kill -KILL "$pid" 2>/dev/null || true
+        [ -n "$pid" ] && kill -KILL "$pid" 2>/dev/null || true
+
+        i=0
+        while cgroup_has_procs && [ "$i" -lt 10 ]; do
+            sleep 0.1 2>/dev/null || sleep 1
+            i=$((i + 1))
+        done
+        rmdir "$CGROUP_DIR" 2>/dev/null || true
     fi
     rm -f "$PID_FILE" /run/user/0/wayland-* 2>/dev/null || true
 
@@ -140,11 +177,47 @@ start_session() {
     export XDG_RUNTIME_DIR="/run/user/0"
     mkdir -p "$XDG_RUNTIME_DIR"
     chmod 700 "$XDG_RUNTIME_DIR"
+    mkdir -p "$CGROUP_DIR" 2>/dev/null || true
+
+    # XFCE4 on Xorg (default: native 2560x1440@60Hz / 1080p@60Hz, zero Wayland/pixman quirks)
+    if [ "$DP_SESSION" = "xfce" ] && command -v Xorg >/dev/null 2>&1 && command -v startxfce4 >/dev/null 2>&1; then
+        log "Launching on-demand DP/HDMI XFCE4 session (Xorg) on $KMS_CARD (OLED=$DP_OLED_MODE)..."
+        rc-service hotdogb-stats-screen stop >/dev/null 2>&1 || true
+        oled_apply_dock_mode
+        rm -f "$PID_FILE"
+
+        setsid sh -c "
+            [ -w '$CGROUP_DIR/cgroup.procs' ] && echo \$\$ > '$CGROUP_DIR/cgroup.procs' 2>/dev/null || true
+            echo \$\$ > '$PID_FILE'
+            export HOME=/root
+            export XDG_RUNTIME_DIR='$XDG_RUNTIME_DIR'
+            export DP_OLED_MODE='$DP_OLED_MODE'
+            exec xinit /usr/local/bin/hotdogb-xfce-xinit.sh -- /usr/bin/Xorg :0 vt7 -keeptty -novtswitch -nolisten tcp >> '$LOG_FILE' 2>&1
+        " </dev/null >/dev/null 2>&1 &
+
+        i=0
+        while [ ! -s "$PID_FILE" ] && [ "$i" -lt 30 ]; do
+            sleep 0.1 2>/dev/null || sleep 1
+            i=$((i + 1))
+        done
+        sleep 0.5 2>/dev/null || sleep 1
+        chvt 7 2>/dev/null || true
+
+        if is_running; then
+            log "Docked XFCE4 session running (pid=$(cat "$PID_FILE" 2>/dev/null || echo ?))"
+            return 0
+        else
+            log "ERROR: Docked XFCE4 session exited immediately (see $LOG_FILE); restoring VT1"
+            stop_session
+            return 1
+        fi
+    fi
+
+    # Wayland sessions (labwc / sway / cage+foot terminal)
     export WLR_DRM_DEVICES="$KMS_CARD"
     export WLR_LIBINPUT_NO_DEVICES=1
     export LIBSEAT_BACKEND="seatd"
 
-    # Start seatd strictly on-demand (zero standalone overhead!)
     if [ ! -S /run/seatd.sock ] && command -v seatd >/dev/null 2>&1; then
         setsid seatd -u root -g root -l silent >/dev/null 2>&1 </dev/null &
         echo "$!" > "$SEATD_PID_FILE"
@@ -155,14 +228,11 @@ start_session() {
         done
     fi
 
-    # Pick requested session binary with graceful fallback
     CMD=""
     WLR_RENDERER_ENV="export WLR_RENDERER=pixman"
     case "$DP_SESSION" in
         sway)
-            if command -v sway >/dev/null 2>&1; then
-                CMD="sway"
-            fi
+            command -v sway >/dev/null 2>&1 && CMD="sway"
             ;;
         labwc)
             if command -v labwc >/dev/null 2>&1; then
@@ -176,7 +246,6 @@ start_session() {
     esac
 
     if [ -z "$CMD" ]; then
-        # Default lightweight docked terminal (cage + foot)
         if command -v cage >/dev/null 2>&1 && command -v foot >/dev/null 2>&1; then
             if [ "$TERM_AUTOLOGIN" = "1" ]; then
                 TERM_CMD="/bin/bash -l"
@@ -185,38 +254,37 @@ start_session() {
             fi
             CMD="cage -s -- foot -f 'DejaVu Sans Mono:size=14' -e $TERM_CMD"
         else
-            log "Wayland stack (labwc/cage/foot) not installed; keeping fbcon on VT1"
+            log "Desktop stack (xfce/labwc/cage+foot) not installed; keeping fbcon on VT1"
             return 0
         fi
     fi
 
     log "Launching on-demand DP/HDMI Wayland session ($DP_SESSION) on $KMS_CARD (OLED=$DP_OLED_MODE)..."
-    # Pause fbcon stats screen while DRM master is held by Wayland
     rc-service hotdogb-stats-screen stop >/dev/null 2>&1 || true
     oled_apply_dock_mode
 
-    # Launch on VT7 in its own session/process-group so stop_session() kills -PGID and frees 100% RAM
     rm -f "$PID_FILE"
     setsid openvt -c 7 -s -w -- sh -c "
+        [ -w '$CGROUP_DIR/cgroup.procs' ] && echo \$\$ > '$CGROUP_DIR/cgroup.procs' 2>/dev/null || true
         echo \$\$ > '$PID_FILE'
         export XDG_RUNTIME_DIR='$XDG_RUNTIME_DIR'
         export WLR_DRM_DEVICES='$KMS_CARD'
         export WLR_LIBINPUT_NO_DEVICES=1
         export LIBSEAT_BACKEND=seatd
         export XDG_CURRENT_DESKTOP=wlroots
+        export DP_OLED_MODE='$DP_OLED_MODE'
         ${WLR_RENDERER_ENV:-:}
         export HOME=/root
         exec $CMD >> '$LOG_FILE' 2>&1
     " </dev/null >/dev/null 2>&1 &
 
-    # Wait up to 3s for compositor PID file to appear and confirm process is alive
     i=0
     while [ ! -s "$PID_FILE" ] && [ "$i" -lt 30 ]; do
         sleep 0.1 2>/dev/null || sleep 1
         i=$((i + 1))
     done
     if is_running; then
-        log "Docked Wayland session running (pid=$(cat "$PID_FILE"))"
+        log "Docked Wayland session running (pid=$(cat "$PID_FILE" 2>/dev/null || echo ?))"
     else
         log "ERROR: Docked Wayland session exited immediately (see $LOG_FILE); restoring VT1"
         stop_session
@@ -235,16 +303,16 @@ case "${1:-sync}" in
         if dp_is_connected; then
             start_session
         else
-            if is_running || [ -f "$PID_FILE" ] || [ -f "$SEATD_PID_FILE" ] || [ -f "$OLED_BL_SAVE" ]; then
+            if is_running || [ -f "$PID_FILE" ] || [ -f "$SEATD_PID_FILE" ] || [ -f "$OLED_BL_SAVE" ] || [ -d "$CGROUP_DIR" ]; then
                 stop_session
             fi
         fi
         ;;
     status)
         if is_running; then
-            echo "Docked DP/HDMI Wayland session: RUNNING (pid=$(cat "$PID_FILE"), mode=$DP_SESSION)"
+            echo "Docked DP/HDMI desktop session: RUNNING (pid=$(cat "$PID_FILE" 2>/dev/null || echo cgroup), mode=$DP_SESSION)"
         else
-            echo "Docked DP/HDMI Wayland session: STOPPED (standalone zero-overhead VPS mode; configured=$DP_SESSION)"
+            echo "Docked DP/HDMI desktop session: STOPPED (standalone zero-overhead VPS mode; configured=$DP_SESSION)"
         fi
         ;;
     *)
