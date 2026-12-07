@@ -16,11 +16,21 @@ ALPINE_TAR="${ALPINE_TAR:-$HOME/hotdogb-mainline/alpine-minirootfs-aarch64.tar.g
 KERNEL="$OUT_DIR/arch/arm64/boot/Image"
 DTB="$OUT_DIR/arch/arm64/boot/dts/qcom/sm8150-oneplus-hotdogb.dtb"
 
+MKBOOTIMG="${MKBOOTIMG:-$(command -v mkbootimg 2>/dev/null || echo "$TOOLS/mkbootimg")}"
+AVBTOOL="${AVBTOOL:-$(command -v avbtool 2>/dev/null || echo "$TOOLS/avbtool")}"
+
 [ -s "$KERNEL" ] || { echo "Missing kernel Image: $KERNEL" >&2; exit 1; }
 [ -s "$DTB" ] || { echo "Missing DTB: $DTB" >&2; exit 1; }
-[ -s "$ALPINE_TAR" ] || { echo "Missing Alpine tar: $ALPINE_TAR" >&2; exit 1; }
+[ -x "$MKBOOTIMG" ] || { echo "Missing mkbootimg ($MKBOOTIMG). Install android-sdk-libsparse-utils/mkbootimg or set TOOLS_DIR." >&2; exit 1; }
+[ -x "$AVBTOOL" ] || { echo "Missing avbtool ($AVBTOOL). Set AVBTOOL or TOOLS_DIR." >&2; exit 1; }
 
-mkdir -p "$WORK_DIR" "$RELEASE_OUT"
+mkdir -p "$WORK_DIR" "$RELEASE_OUT" "$(dirname "$ALPINE_TAR")"
+if [ ! -s "$ALPINE_TAR" ]; then
+    echo "=== Downloading Alpine 3.21 aarch64 minirootfs ==="
+    LATEST=$(curl -sL "https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/aarch64/latest-releases.yaml" \
+        | awk '/file: alpine-minirootfs-.*-aarch64.tar.gz/{print $2; exit}')
+    curl -fL "https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/aarch64/$LATEST" -o "$ALPINE_TAR"
+fi
 
 echo "=== [1/3] Building minimal standalone switch_root initramfs ==="
 ROOTFS="$WORK_DIR/rootfs"
@@ -150,7 +160,7 @@ echo "Cmdline (${#CMDLINE} bytes): $CMDLINE"
 RAW_IMG="$WORK_DIR/boot-hotdogb-7.0-vps-raw.img"
 AVB_IMG="$WORK_DIR/boot.img"
 
-"$TOOLS/mkbootimg" \
+"$MKBOOTIMG" \
     --header_version 2 \
     --pagesize 4096 \
     --base 0x00000000 \
@@ -167,14 +177,14 @@ AVB_IMG="$WORK_DIR/boot.img"
 
 cp "$RAW_IMG" "$AVB_IMG"
 RAW_SHA=$(sha256sum "$RAW_IMG" | awk '{print $1}')
-"$TOOLS/avbtool" add_hash_footer \
+"$AVBTOOL" add_hash_footer \
     --image "$AVB_IMG" \
     --partition_name boot \
     --partition_size 100663296 \
     --algorithm NONE \
     --salt "$RAW_SHA"
 
-"$TOOLS/avbtool" verify_image --image "$AVB_IMG"
+"$AVBTOOL" verify_image --image "$AVB_IMG"
 
 cp "$AVB_IMG" "$RELEASE_OUT/boot-hotdogb-7.0-vps-avb.img"
 ls -lh "$RELEASE_OUT/boot-hotdogb-7.0-vps-avb.img"

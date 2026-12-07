@@ -1,0 +1,13 @@
+--- a/drivers/input/rmi4/rmi_driver.c
++++ b/drivers/input/rmi4/rmi_driver.c
+@@ -142,7 +142,9 @@
+ 				data->f01_container->fd.data_base_addr + 1,
+ 				data->irq_status, data->num_of_irq_regs);
+ 		if (error < 0) {
+-			dev_err(dev, "Failed to read irqs, code=%d\n", error);
++			dev_err_ratelimited(dev, "Failed to read irqs, code=%d\n", error);
++			/* A failed read leaves the level IRQ asserted. Avoid a tight retry storm. */
++			usleep_range(10000, 20000);
+ 			return error;
+ 		}
+ 	}

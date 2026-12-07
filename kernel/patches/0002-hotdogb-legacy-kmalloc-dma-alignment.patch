@@ -1,0 +1,37 @@
+--- a/arch/arm64/Kconfig
++++ b/arch/arm64/Kconfig
+@@ -115,7 +115,7 @@
+ 	select DCACHE_WORD_ACCESS
+ 	select HAVE_EXTRA_IPI_TRACEPOINTS
+ 	select DYNAMIC_FTRACE if FUNCTION_TRACER
+-	select DMA_BOUNCE_UNALIGNED_KMALLOC
++	select DMA_BOUNCE_UNALIGNED_KMALLOC if !HOTDOGB_LEGACY_DMA_ALIGNMENT
+ 	select DMA_DIRECT_REMAP
+ 	select EDAC_SUPPORT
+ 	select FRAME_POINTER
+@@ -2626,3 +2626,11 @@
+ source "arch/arm64/kvm/Kconfig"
+ 
+ source "kernel/livepatch/Kconfig"
++
++config HOTDOGB_LEGACY_DMA_ALIGNMENT
++	bool "Legacy cache-aligned kmalloc for hotdogb bring-up"
++	help
++	  Use the downstream arm64 128-byte minimum kmalloc alignment and
++	  avoid small-object alignment bouncing. Intended for this dedicated
++	  OnePlus 7T build; normal arm64 allocation behaviour is unchanged
++	  when this option is disabled.
+--- a/arch/arm64/include/asm/cache.h
++++ b/arch/arm64/include/asm/cache.h
+@@ -33,7 +33,11 @@
+  * the CPU.
+  */
+ #define ARCH_DMA_MINALIGN	(128)
++#ifdef CONFIG_HOTDOGB_LEGACY_DMA_ALIGNMENT
++#define ARCH_KMALLOC_MINALIGN	ARCH_DMA_MINALIGN
++#else
+ #define ARCH_KMALLOC_MINALIGN	(8)
++#endif
+ 
+ #if !defined(__ASSEMBLER__) && !defined(BUILD_VDSO)
+ 

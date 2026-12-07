@@ -107,20 +107,23 @@ rc-service tailscale start && tailscale up    # Optional Tailscale mesh VPN
 
 ---
 
-## Building from Source (WSL2 / Ubuntu 22.04+)
+## Building from Source (Self-Contained, WSL2 / Ubuntu 22.04+)
+
+This repository is **100% self-contained** — all kernel patches, base Kconfig, DTS, and DTBO filter scripts live inside the repo, and `build-kernel-7.0.sh` automatically clones the upstream [Nura SM8150 Linux tree](https://gitlab.nura.eco/soc/qualcomm-sm8150/linux) at `KERNEL_TAG` (default: `v7.0.0-sm8150`):
 
 ```bash
-# 1. Build Linux 7.0.0 kernel, HD1901 DTB, and loadable modules
+# 1. Auto-clone Nura SM8150 kernel, apply hotdogb patches, and compile Image + DTB + modules
+#    (override KERNEL_TAG=v7.1.0-sm8150 to rebase onto newer releases)
 ./scripts/build-kernel-7.0.sh
 
-# 2. Build stock-derived filtered DTBO (requires your backed-up dtbo_b.img)
-python3 ./scripts/build-filtered-dtbo.py
+# 2. Build stock-derived filtered DTBO (pass your backed-up stock dtbo_b.img)
+STOCK_DTBO=/path/to/dtbo_b.img python3 ./scripts/build-filtered-dtbo.py
 
 # 3. Pack 96 MiB AVB-verified boot image with dynamic PARTNAME=userdata initramfs
 ./scripts/build-vps-bootimg.sh
 
 # 4. Build QEMU-free Alpine 3.21 ARM64 sparse ext4 rootfs (via native apk.static)
-sudo ./scripts/build-vps-rootfs.sh
+sudo SSH_PUBKEY=~/.ssh/id_ed25519.pub ./scripts/build-vps-rootfs.sh
 ```
 
 See [docs/MAINLINE-VPS-GUIDE.md](docs/MAINLINE-VPS-GUIDE.md) for the complete engineering log, hardware direct-boot contracts, and troubleshooting notes.
@@ -132,9 +135,15 @@ See [docs/MAINLINE-VPS-GUIDE.md](docs/MAINLINE-VPS-GUIDE.md) for the complete en
 ```text
 ├── dts/
 │   └── sm8150-oneplus-hotdogb.dts    # Mainline Linux 7.0.0 HD1901 device tree
+├── kernel/
+│   ├── config-hotdogb-base.aarch64   # Base SM8150 ARM64 kernel config
+│   └── patches/
+│       ├── 0001-rmi4-irq-error-backoff.patch
+│       └── 0002-hotdogb-legacy-kmalloc-dma-alignment.patch
 ├── scripts/
-│   ├── build-kernel-7.0.sh           # Kernel patches (ABL head.S, UFS HS-G3/PM_LVL_0/DMA32/hardirq, RMI4) & build
+│   ├── build-kernel-7.0.sh           # Auto-clones Nura SM8150 kernel, applies patches & builds Image/modules
 │   ├── build-filtered-dtbo.py        # Stock HD1901 DTBO filter (drops fragment@46/59/60, 4096-aligned, AVB)
+│   ├── filter-dtbo-overlay.py        # Self-contained DTBO external/local phandle fixup filter
 │   ├── build-vps-bootimg.sh          # Header-v2 AVB boot image + dynamic PARTNAME=userdata initramfs
 │   ├── build-vps-rootfs.sh           # Native x86_64 apk.static Alpine 3.21 ARM64 rootfs builder
 │   ├── hotdogb-ab-deploy.sh          # Safe hands-free Dual-Linux Slot A/B kernel deployer

@@ -3,18 +3,27 @@ set -Eeuo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+KERNEL_REPO="${KERNEL_REPO:-https://gitlab.nura.eco/soc/qualcomm-sm8150/linux.git}"
+KERNEL_TAG="${KERNEL_TAG:-v7.0.0-sm8150}"
 KERNEL_DIR="${KERNEL_DIR:-$HOME/hotdogb-mainline/linux-7.0}"
 OUT_DIR="${OUT_DIR:-$HOME/hotdogb-mainline/build-7.0}"
 PORT_DIR="$REPO_DIR"
-UPSTREAM_ROOT="${UPSTREAM_ROOT:-$(cd "$REPO_DIR/.." && pwd)}"
-PMAPORTS_CFG="${PMAPORTS_CFG:-$UPSTREAM_ROOT/hotdog-linux-bringup/aports/device/testing/linux-oneplus-hotdog-mainline616/config-oneplus-hotdog-mainline616.aarch64}"
-HOTDOGB_PATCHES="${HOTDOGB_PATCHES:-$UPSTREAM_ROOT/hotdogb-linux/linux/patches}"
-HOTDOG_PATCHES="${HOTDOG_PATCHES:-$UPSTREAM_ROOT/hotdog-linux-bringup/aports/device/testing/linux-oneplus-hotdog-mainline616}"
+BASE_CFG="${BASE_CFG:-$REPO_DIR/kernel/config-hotdogb-base.aarch64}"
+PATCH_DIR="${PATCH_DIR:-$REPO_DIR/kernel/patches}"
+
+if [ ! -d "$KERNEL_DIR/.git" ]; then
+    echo "=== [0/5] Cloning Nura SM8150 kernel ($KERNEL_TAG) into $KERNEL_DIR ==="
+    mkdir -p "$(dirname "$KERNEL_DIR")"
+    git clone --depth=1 --branch "$KERNEL_TAG" "$KERNEL_REPO" "$KERNEL_DIR"
+fi
 
 cd "$KERNEL_DIR"
 
-echo "=== [1/5] Preparing clean git branch hotdogb-vps-7.0 ==="
-git checkout -f v7.0.0-sm8150
+echo "=== [1/5] Preparing clean git branch hotdogb-vps-7.0 from $KERNEL_TAG ==="
+if ! git rev-parse --verify -q "refs/tags/$KERNEL_TAG" >/dev/null 2>&1; then
+    git fetch --depth=1 origin "refs/tags/$KERNEL_TAG:refs/tags/$KERNEL_TAG"
+fi
+git checkout -f "$KERNEL_TAG"
 git clean -fd
 git checkout -B hotdogb-vps-7.0
 
@@ -171,8 +180,8 @@ if "ufs_qcom_set_dma_mask" not in s:
 PYEOF
 
 # Patch 3: Synaptics S3706A/B RMI4 touch IRQ backoff + HD1901 legacy 128-byte kmalloc DMA alignment (fixes Samsung KLUDG4UHDB-B2D1 UFS!)
-patch -p1 < "$HOTDOGB_PATCHES/rmi4-irq-error-backoff.patch"
-patch -p1 < "$HOTDOGB_PATCHES/7.3/0008-hotdogb-legacy-kmalloc-dma-alignment.patch"
+patch -p1 < "$PATCH_DIR/0001-rmi4-irq-error-backoff.patch"
+patch -p1 < "$PATCH_DIR/0002-hotdogb-legacy-kmalloc-dma-alignment.patch"
 
 # Patch 4: Install our HD1901 (hotdogb) DTS
 cp "$PORT_DIR/dts/sm8150-oneplus-hotdogb.dts" arch/arm64/boot/dts/qcom/sm8150-oneplus-hotdogb.dts
@@ -180,9 +189,9 @@ if ! grep -q "DTC_FLAGS_sm8150-oneplus-hotdogb" arch/arm64/boot/dts/qcom/Makefil
     sed -i 's/dtb-\$(CONFIG_ARCH_QCOM)\t+= sm8150-oneplus-hotdogb.dtb/DTC_FLAGS_sm8150-oneplus-hotdogb := -@\ndtb-$(CONFIG_ARCH_QCOM)\t+= sm8150-oneplus-hotdogb.dtb/' arch/arm64/boot/dts/qcom/Makefile
 fi
 
-echo "=== [3/5] Configuring Linux 7.0.0 for hotdogb VPS + Screen/Touch ==="
+echo "=== [3/5] Configuring Linux ($KERNEL_TAG) for hotdogb VPS + Screen/Touch ==="
 mkdir -p "$OUT_DIR"
-cp "$PMAPORTS_CFG" "$OUT_DIR/.config"
+cp "$BASE_CFG" "$OUT_DIR/.config"
 
 # Apply config overrides cleanly via scripts/config
 CFG="$OUT_DIR/.config"

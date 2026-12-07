@@ -14,13 +14,14 @@ import subprocess
 import tempfile
 
 import os
+import shutil
 
-REPO_DIR = pathlib.Path(__file__).resolve().parent.parent
-UPSTREAM_ROOT = REPO_DIR.parent
-STOCK_DTBO = pathlib.Path(os.environ.get("STOCK_DTBO", UPSTREAM_ROOT / "backups/HD1901/dtbo_b.img"))
+SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
+REPO_DIR = SCRIPT_DIR.parent
+STOCK_DTBO = pathlib.Path(os.environ.get("STOCK_DTBO", REPO_DIR / "backups/dtbo_b.img"))
 MAINLINE_DTB = pathlib.Path(os.environ.get("MAINLINE_DTB", pathlib.Path.home() / "hotdogb-mainline/build-7.0/arch/arm64/boot/dts/qcom/sm8150-oneplus-hotdogb.dtb"))
-FILTER_SCRIPT = pathlib.Path(os.environ.get("FILTER_SCRIPT", UPSTREAM_ROOT / "hotdog-linux-bringup/scripts/filter-dtbo-overlay.py"))
-AVBTOOL = os.environ.get("AVBTOOL", str(pathlib.Path.home() / "hotdogb-mainline/tools/avbtool"))
+FILTER_SCRIPT = pathlib.Path(os.environ.get("FILTER_SCRIPT", SCRIPT_DIR / "filter-dtbo-overlay.py"))
+AVBTOOL = os.environ.get("AVBTOOL") or shutil.which("avbtool") or str(pathlib.Path.home() / "hotdogb-mainline/tools/avbtool")
 WIN_OUT = pathlib.Path(os.environ.get("OUT_DTBO", REPO_DIR / "out/dtbo_b-hotdogb-filtered.img"))
 PARTITION_SIZE = 25165824  # 24 MiB
 TARGET_ENTRIES = (2, 3, 4)
