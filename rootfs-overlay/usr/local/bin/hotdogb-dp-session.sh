@@ -89,6 +89,19 @@ find_kms_card() {
     echo "/dev/dri/card1"
 }
 
+dpu_set_perf_mode() {
+    # SM8150 DPU widebus clock calc drops MDP clk to 150 MHz when DSI-1 is off, causing
+    # 2560x1440@60Hz FIFO underruns (solid blue screen). perf_mode=1 locks max MDP clk (460 MHz)
+    # while docked; perf_mode=0 restores low-power dynamic scaling when unplugged.
+    mode="$1"
+    if [ ! -d /sys/kernel/debug/dri ]; then
+        mount -t debugfs none /sys/kernel/debug 2>/dev/null || true
+    fi
+    for pm in /sys/kernel/debug/dri/*/debug/core_perf/perf_mode; do
+        [ -w "$pm" ] && echo "$mode" > "$pm" 2>/dev/null || true
+    done
+}
+
 cgroup_has_procs() {
     [ -r "$CGROUP_DIR/cgroup.procs" ] && [ -s "$CGROUP_DIR/cgroup.procs" ]
 }
@@ -160,7 +173,8 @@ stop_session() {
         rm -f "$SEATD_PID_FILE" /run/seatd.sock
     fi
 
-    # Restore OLED backlight and return control to VT1 fbcon split dashboard/terminal
+    # Restore low-power dynamic DPU clocks, OLED backlight, and VT1 fbcon split dashboard/terminal
+    dpu_set_perf_mode 0
     oled_restore_after_undock
     chvt 1 2>/dev/null || true
     if ! rc-service hotdogb-stats-screen status >/dev/null 2>&1; then
@@ -183,6 +197,7 @@ start_session() {
     if [ "$DP_SESSION" = "xfce" ] && command -v Xorg >/dev/null 2>&1 && command -v startxfce4 >/dev/null 2>&1; then
         log "Launching on-demand DP/HDMI XFCE4 session (Xorg) on $KMS_CARD (OLED=$DP_OLED_MODE)..."
         rc-service hotdogb-stats-screen stop >/dev/null 2>&1 || true
+        dpu_set_perf_mode 1
         oled_apply_dock_mode
         rm -f "$PID_FILE"
 
@@ -261,6 +276,7 @@ start_session() {
 
     log "Launching on-demand DP/HDMI Wayland session ($DP_SESSION) on $KMS_CARD (OLED=$DP_OLED_MODE)..."
     rc-service hotdogb-stats-screen stop >/dev/null 2>&1 || true
+    dpu_set_perf_mode 1
     oled_apply_dock_mode
 
     rm -f "$PID_FILE"

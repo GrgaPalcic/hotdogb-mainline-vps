@@ -40,8 +40,27 @@ if [ -n "$EXT_OUT" ]; then
     fi
 fi
 
+# Apply clean XFCE4 defaults once inside the session D-Bus (Greybird + Adwaita, no compositor lag, no DPMS sleep)
+XFCE_SESSION_CMD='
+XFCE_INIT_STAMP="/root/.config/xfce4/.hotdogb-defaults-v1"
+if [ ! -f "$XFCE_INIT_STAMP" ]; then
+    (
+        sleep 3
+        xfconf-query -c xfwm4 -p /general/use_compositing -n -t bool -s false 2>/dev/null || true
+        xfconf-query -c xsettings -p /Net/ThemeName -n -t string -s Greybird 2>/dev/null || true
+        xfconf-query -c xsettings -p /Net/IconThemeName -n -t string -s Adwaita 2>/dev/null || true
+        xfconf-query -c xsettings -p /Xft/DPI -n -t int -s 112 2>/dev/null || true
+        xfconf-query -c xfce4-power-manager -p /xfce4-power-manager/dpms-enabled -n -t bool -s false 2>/dev/null || true
+        xfconf-query -c xfce4-power-manager -p /xfce4-power-manager/blank-on-ac -n -t int -s 0 2>/dev/null || true
+        xfconf-query -c xfce4-power-manager -p /xfce4-power-manager/blank-on-battery -n -t int -s 0 2>/dev/null || true
+        mkdir -p /root/.config/xfce4 && touch "$XFCE_INIT_STAMP"
+    ) >/dev/null 2>&1 &
+fi
+exec startxfce4
+'
+
 if command -v dbus-run-session >/dev/null 2>&1; then
-    exec dbus-run-session -- startxfce4
+    exec dbus-run-session -- sh -c "$XFCE_SESSION_CMD"
 else
-    exec startxfce4
+    exec sh -c "$XFCE_SESSION_CMD"
 fi

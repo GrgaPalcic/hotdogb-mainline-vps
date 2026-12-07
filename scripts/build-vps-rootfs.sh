@@ -208,7 +208,7 @@ echo "=== [3/7] Installing production VPS + Qualcomm SM8150 packages via apk.sta
     qbootctl qbootctl-openrc \
     bluez bluez-openrc bluez-btmgmt \
     seatd cage labwc waybar fuzzel swaybg wlr-randr dbus dbus-x11 foot font-dejavu mesa-dri-gallium \
-    xorg-server xf86-input-libinput xinit xrandr xset xsetroot xfce4 xfce4-terminal adwaita-icon-theme \
+    xorg-server xf86-input-libinput xinit xrandr xset xsetroot xfce4 xfce4-terminal adwaita-icon-theme adwaita-xfce-icon-theme greybird-themes \
     linux-firmware-ath10k \
     rmtfs@edge tqftpserv@edge
 
