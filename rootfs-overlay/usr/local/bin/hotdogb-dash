@@ -7,6 +7,14 @@ CONF="/etc/hotdogb-dash.conf"
 PAGE="/run/hotdogb-dash-page"
 PANE_PID_FILE="/run/hotdogb-stats-pane.pid"
 
+svc_restart() {
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl restart "$1" >/dev/null 2>&1 || true
+    elif command -v rc-service >/dev/null 2>&1; then
+        rc-service "$1" restart >/dev/null 2>&1 || true
+    fi
+}
+
 ensure_conf() {
     [ -f "$CONF" ] && return 0
     cat > "$CONF" <<'CEOF'
@@ -104,7 +112,7 @@ case "${1:-help}" in
     case "$m" in
       split|dash|term)
         set_conf DASH_MODE "$m" 1
-        rc-service hotdogb-stats-screen restart >/dev/null 2>&1 || true
+        svc_restart hotdogb-stats-screen
         echo "Switched console mode -> $m"
         ;;
       *) echo "Invalid mode '$m'. Use: split | dash | term" >&2; exit 2 ;;
@@ -115,20 +123,20 @@ case "${1:-help}" in
     case "$val" in
       0|1)
         set_conf TERM_AUTOLOGIN "$val" 0
-        rc-service hotdogb-stats-screen restart >/dev/null 2>&1 || true
+        svc_restart hotdogb-stats-screen
         echo "Updated TERM_AUTOLOGIN=$val (0=require /bin/login, 1=autologin root on tty1)"
         ;;
       *) echo "Invalid autologin '$val'. Use: 0 | 1" >&2; exit 2 ;;
     esac
     ;;
   dp-session)
-    val="${2:-xfce}"
+    val="${2:-plasma}"
     case "$val" in
-      xfce|xfce-x11|labwc|sway|terminal|none)
+      plasma|xfce|xfce-x11|labwc|sway|terminal|none)
         set_conf DP_SESSION "$val" 1
         echo "Updated DP_SESSION=\"$val\" (on-demand desktop session when DP/HDMI monitor connects)"
         ;;
-      *) echo "Invalid dp-session '$val'. Use: xfce | xfce-x11 | labwc | sway | terminal | none" >&2; exit 2 ;;
+      *) echo "Invalid dp-session '$val'. Use: plasma | xfce | xfce-x11 | labwc | sway | terminal | none" >&2; exit 2 ;;
     esac
     ;;
   dp-oled)
@@ -228,6 +236,6 @@ case "${1:-help}" in
     cat "$CONF"
     ;;
   *)
-    echo "Usage: hotdogb-dash {mode split|dash|term | autologin 0|1 | dp-session xfce|xfce-x11|labwc|sway|terminal|none | dp-oled blank|dash | attach | displays | page 0..3 | sleep | wake | brightness <0..1023> | timeout <sec|0> | dp-awake 1|0 | refresh <1..300> | title <text> | custom <abs-path|''> | status}"
+    echo "Usage: hotdogb-dash {mode split|dash|term | autologin 0|1 | dp-session plasma|xfce|xfce-x11|labwc|sway|terminal|none | dp-oled blank|dash | attach | displays | page 0..3 | sleep | wake | brightness <0..1023> | timeout <sec|0> | dp-awake 1|0 | refresh <1..300> | title <text> | custom <abs-path|''> | status}"
     ;;
 esac
