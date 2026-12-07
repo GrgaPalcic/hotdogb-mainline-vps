@@ -81,6 +81,7 @@ echo "=== [3/7] Installing production VPS + Qualcomm SM8150 packages via apk.sta
     nftables iptables ip6tables wireguard-tools tailscale tailscale-openrc \
     docker docker-cli docker-cli-compose docker-openrc \
     qbootctl qbootctl-openrc \
+    bluez bluez-openrc bluez-btmgmt \
     linux-firmware-ath10k \
     rmtfs@edge tqftpserv@edge
 
@@ -162,9 +163,9 @@ EOF
 mkdir -p "$ROOTFS/var/lib/misc"
 chown 101:101 "$ROOTFS/var/lib/misc" 2>/dev/null || true
 
-# Copy charge-guard, thermal-cap, stats screen, touch controller, dash CLI, and board BDF packer
+# Copy charge-guard, thermal-cap, BT init, stats screen, touch controller, dash CLI, and board BDF packer
 mkdir -p "$ROOTFS/usr/local/bin"
-for f in hotdogb-charge-guard.sh hotdogb-thermal-cap.sh hotdogb-stats-screen.sh hotdogb-touch-ctrl.py hotdogb-dash hotdogb-prepare-board.py; do
+for f in hotdogb-charge-guard.sh hotdogb-thermal-cap.sh hotdogb-bt-init.sh hotdogb-stats-screen.sh hotdogb-touch-ctrl.py hotdogb-dash hotdogb-prepare-board.py; do
     sed 's/\r$//' "$PORT_DIR/rootfs-overlay/usr/local/bin/$f" > "$ROOTFS/usr/local/bin/$f"
     chmod 755 "$ROOTFS/usr/local/bin/$f"
 done
@@ -251,6 +252,14 @@ start() {
             cp -f /mnt/dsp_ro/cdsp/fastrpc_shell* "$FW_DST/" 2>/dev/null || true
             cp -f /mnt/dsp_ro/cdsp/* /usr/share/qcom/cdsp/ 2>/dev/null || true
             umount /mnt/dsp_ro 2>/dev/null || true
+        fi
+    fi
+    BT_DEV=$(find_part_by_name bluetooth_b || find_part_by_name bluetooth_a || true)
+    if [ ! -f /lib/firmware/qca/crbtfw21.tlv ] && [ -n "$BT_DEV" ] && [ -b "$BT_DEV" ]; then
+        mkdir -p /mnt/bt_ro /lib/firmware/qca
+        if mount -o ro "$BT_DEV" /mnt/bt_ro 2>/dev/null; then
+            cp -f /mnt/bt_ro/image/cr* /lib/firmware/qca/ 2>/dev/null || true
+            umount /mnt/bt_ro 2>/dev/null || true
         fi
     fi
     if [ ! -f /lib/firmware/qcom/a640_gmu.bin ] && command -v python3 >/dev/null 2>&1; then
@@ -462,8 +471,8 @@ sed -i 's|^tty1::|#tty1::|' "$ROOTFS/etc/inittab"
 sed -i '/ttyGS0/d' "$ROOTFS/etc/inittab"
 sed -i '1i ::sysinit:/usr/local/bin/hotdogb-early-shell.sh' "$ROOTFS/etc/inittab"
 
-# Ensure Docker bridge/NAT, firewall, S3706A touch, and native DPU/DSI + Adreno 640 modules load cleanly at boot
-for m in bridge br_netfilter nf_conntrack nft_ct nf_nat nft_masq nft_compat xt_MASQUERADE xt_addrtype xt_conntrack gpi rmi_core rmi_i2c dispcc-sm8250 qcom-refgen-regulator panel-samsung-sofef03f msm; do
+# Ensure Docker bridge/NAT, firewall, S3706A touch, native DPU/DSI/DP + Adreno 640, and WCN3990 BT modules load cleanly at boot
+for m in bridge br_netfilter nf_conntrack nft_ct nf_nat nft_masq nft_compat xt_MASQUERADE xt_addrtype xt_conntrack gpi rmi_core rmi_i2c dispcc-sm8250 qcom-refgen-regulator panel-samsung-sofef03f msm typec_displayport hci_uart; do
     grep -qx "$m" "$ROOTFS/etc/modules" || echo "$m" >> "$ROOTFS/etc/modules"
 done
 mkdir -p "$ROOTFS/etc/modprobe.d"
@@ -598,9 +607,29 @@ depend() {
 TEOF
 chmod 755 "$ROOTFS/etc/init.d/hotdogb-thermal-cap"
 
+# WCN3990 Bluetooth 5.1 deterministic BD_ADDR initializer
+cat > "$ROOTFS/etc/init.d/hotdogb-bt-init" <<'BEOF'
+#!/sbin/openrc-run
+name="hotdogb-bt-init"
+description="Provision deterministic BD_ADDR for WCN3990 Bluetooth 5.1"
+
+depend() {
+    need localmount
+    after modules
+    before bluetooth
+}
+
+start() {
+    ebegin "Initializing WCN3990 Bluetooth controller"
+    /usr/local/bin/hotdogb-bt-init.sh
+    eend $?
+}
+BEOF
+chmod 755 "$ROOTFS/etc/init.d/hotdogb-bt-init"
+
 for s in devfs dmesg sysfs procfs cgroups udev udev-trigger hotdogb-watchdog; do add_svc "$s" sysinit; done
 for s in root localmount loopback modules hostname bootmisc sysctl swclock seedrng syslog hotdogb-usb-gadget dnsmasq sshd; do add_svc "$s" boot; done
-for s in hotdogb-firstboot qbootctl nftables chronyd hotdogb-wifi docker hotdogb-charge-guard hotdogb-thermal-cap hotdogb-stats-screen; do add_svc "$s" default; done
+for s in hotdogb-firstboot qbootctl nftables chronyd dbus hotdogb-bt-init bluetooth hotdogb-wifi docker hotdogb-charge-guard hotdogb-thermal-cap hotdogb-stats-screen; do add_svc "$s" default; done
 for s in mount-ro killprocs savecache; do add_svc "$s" shutdown; done
 
 # Show OpenRC boot status on tty0 and persist /var/log/rc.log

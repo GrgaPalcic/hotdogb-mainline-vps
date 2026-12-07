@@ -219,13 +219,24 @@ CFG="$OUT_DIR/.config"
     --enable VIDEO_DEV \
     --module VIDEO_QCOM_VENUS \
     --enable SM_VIDEOCC_8150 \
-    --disable BT \
+    --module BT \
+    --enable BT_BREDR \
+    --enable BT_LE \
+    --module BT_RFCOMM \
+    --enable BT_RFCOMM_TTY \
+    --module BT_BNEP \
+    --module BT_HIDP \
+    --module BT_HCIUART \
+    --enable BT_HCIUART_SERDEV \
+    --enable BT_HCIUART_QCA \
+    --enable SERIAL_DEV_BUS \
+    --enable SERIAL_DEV_CTRL_TTYPORT \
     --disable NFC \
     --module DRM_MSM \
     --enable DRM_MSM_DPU \
     --enable DRM_MSM_DSI \
     --enable DRM_MSM_DSI_7NM_PHY \
-    --disable DRM_MSM_DP \
+    --enable DRM_MSM_DP \
     --disable DRM_MSM_HDMI \
     --disable DRM_MSM_MDP4 \
     --disable DRM_MSM_MDP5 \

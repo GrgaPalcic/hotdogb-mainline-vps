@@ -7,7 +7,7 @@
 
 Turn a **OnePlus 7T (`HD1901` / `hotdogb`, Qualcomm Snapdragon 855+ SM8150-AC, 8 cores / 8 GB RAM / 128 GB UFS 3.0)** into a **standalone, bare-metal Mainline Linux 7.0.0 VPS** that boots directly from OnePlus ABL — no Android, no Termux/chroot, no EDK II/GRUB, and no PC tether required.
 
-Built as a **0.63 W idle** fanless ARM64 home server with a **built-in battery UPS**, **24/7 hardware charge-limit protection (50–60% + 45 °C cutoff)**, **native Docker 27.3.1**, **Adreno 640 Vulkan 1.3 GPU**, **Hexagon 690 CDSP**, **780 Mbps 5 GHz Wi-Fi**, **hands-free Dual-Linux Slot A/B watchdog rollback**, and a **native 90 Hz 1080×2400 OLED touch status screen** with hardware backlight dimming and true MIPI DSI DPMS sleep.
+Built as a **0.63 W idle** fanless ARM64 home server with a **built-in battery UPS**, **24/7 hardware charge-limit protection (50–60% + 45 °C cutoff)**, **native Docker 27.3.1**, **Adreno 640 Vulkan 1.3 GPU**, **Hexagon 690 CDSP**, **780 Mbps 5 GHz Wi-Fi**, **Bluetooth 5.1**, **USB-C DisplayPort / HDMI Alt-Mode**, **hands-free Dual-Linux Slot A/B watchdog rollback**, and a **native 90 Hz 1080×2400 OLED touch status screen** with hardware backlight dimming and true MIPI DSI DPMS sleep.
 
 ---
 
@@ -22,8 +22,9 @@ Built as a **0.63 W idle** fanless ARM64 home server with a **built-in battery U
 | **Hexagon 690 CDSP (`fastrpc`)** | ✅ | `remoteproc1` (`cdsp.mdt` + 16 MiB `<4 GiB` `fastrpc_mem` + 8 IOMMU CBs), `/dev/fastrpc-cdsp` verified live (`FASTRPC_IOCTL_INIT_ATTACH -> OK`, 0 faults) |
 | **8 GB RAM + 128 GB UFS 3.0** | ✅ | 7.4 GiB usable RAM; **95.7 GB ext4** on `PARTNAME=userdata` (**177 MB/s** fsync writes, `UFS_HS_G3` + `UFS_PM_LVL_0`, 0 errors) |
 | **Native 90 Hz OLED + S3706A Touch** | ✅ | Qualcomm MDSS/DPU (`0x50000001`) + MIPI DSI `samsung,sofef03f` (**1080×2400 @ 90 Hz**, `underrun=0`), LP hardware backlight (`0..1023`), true DPMS power-off, Synaptics `S3706A` touch |
-| **USB-C PD 3.0 Dual-Role + NCM/ACM** | ✅ | `pm8150b_typec` (`port0`: `dual`, PD 3.0), `fsa4480`, `xhci-hcd`, `r8152` GbE driver ready; composite NCM `172.16.42.1/24` + `ttyGS0` rescue shell |
+| **USB-C PD 3.0 + DisplayPort / HDMI Alt-Mode** | ✅ | `pm8150b_typec` (`port0`: `dual`, PD 3.0, SVID `ff01` / VDO `0x00001c46` active), `mdss_dp` (`card1-DP-1`, 2-lane HBR2 DP/HDMI out via USB-C adapters/docks), `fsa4480`, `xhci-hcd`, `r8152`, composite NCM `172.16.42.1/24` + `ttyGS0` |
 | **WCN3990 Wi-Fi (2.4 & 5 GHz)** | ✅ | `rmtfs` + `tqftpserv` + `qcom_q6v5_mss` + `ath10k_snoc` with device's own packed `board-2.bin` (`wlan0`, **780 Mbps 80 MHz 5 GHz** verified live) |
+| **WCN3990 Bluetooth 5.1 (`btqca`)** | ✅ | `uart13` (`ttyHS0` + `hci_uart` + `btqca`, `crbtfw21.tlv`/`crnv21.bin` from `bluetooth_b`), `BlueZ 5.79`, `hotdogb-bt-init` deterministic BD_ADDR, live BR/EDR + BLE scanning verified |
 | **Native Docker + Firewall + VPN** | ✅ | **Docker 27.3.1** + Compose (`overlay2`, `cgroupfs v2`, `nft_compat`), `nftables` (`inet vps_filter`), WireGuard & Tailscale |
 | **24/7 Battery Charge Guard** | ✅ | `bq27411-0` fuel gauge + `pm8150b-charger` SMB5 live hardware charge-cutoff (**50–60%** cap + **45 °C** cutoff without dropping USB) |
 | **Dual-Linux Slot A/B Rollback** | ✅ | Stress-tested hands-free (`panic=3` crash loop on Slot `_b` -> ABL marked `_b` unbootable & auto-recovered to Golden Slot `_a` in ~65s, 0 button presses) |
@@ -157,6 +158,7 @@ See [docs/MAINLINE-VPS-GUIDE.md](docs/MAINLINE-VPS-GUIDE.md) for the complete en
 │   ├── hotdogb-ab-deploy.sh          # Safe hands-free Dual-Linux Slot A/B kernel deployer
 │   └── fix-win11-adb-guid.ps1        # Windows 11 LineageOS USB ADB GUID helper
 ├── rootfs-overlay/usr/local/bin/
+│   ├── hotdogb-bt-init.sh            # WCN3990 Bluetooth 5.1 deterministic BD_ADDR initializer
 │   ├── hotdogb-charge-guard.sh       # 24/7 50–60% + 45 °C battery protection daemon
 │   ├── hotdogb-thermal-cap.sh        # 4-tier TSENS CPU + battery thermal frequency cap daemon
 │   ├── hotdogb-stats-screen.sh       # Dynamic 90 Hz 1080×2400 OLED VPS stats dashboard + true DPMS sleep
