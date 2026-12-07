@@ -1,0 +1,567 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+# Build standalone persistent Alpine 3.21 + edge/community ARM64 VPS rootfs
+# for OnePlus 7T (HD1901 / hotdogb) -> sparse ext4 image ready for `fastboot flash userdata`
+# (auto-expanded on first boot to fill all 97.25 GiB of /dev/sda22!).
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+BUILD_HOME="${BUILD_HOME:-${SUDO_USER:+/home/$SUDO_USER}}"
+BUILD_HOME="${BUILD_HOME:-$HOME}"
+KERNEL_SRC="${KERNEL_SRC:-$BUILD_HOME/hotdogb-mainline/linux-7.0}"
+KERNEL_OUT="${KERNEL_OUT:-$BUILD_HOME/hotdogb-mainline/build-7.0}"
+WORK="${WORK:-$BUILD_HOME/hotdogb-mainline/vps-rootfs-build}"
+ROOTFS="$WORK/rootfs"
+RAW_EXT4="$WORK/hotdogb-vps-rootfs.ext4"
+PORT_DIR="$REPO_DIR"
+RELEASE_OUT="${RELEASE_OUT:-$REPO_DIR/out}"
+SSH_PUBKEY="${SSH_PUBKEY:-}"
+PUBLIC_RELEASE="${PUBLIC_RELEASE:-0}"
+ALPINE_TAR="${ALPINE_TAR:-$BUILD_HOME/hotdogb-mainline/alpine-minirootfs-aarch64.tar.gz}"
+IMG_SIZE_MB=1536  # 1.5 GiB sparse image -> expands to 95.7 GiB on first boot!
+
+if [ "$(id -u)" -ne 0 ]; then
+    echo "Must run as root (via sudo) to preserve ownership and mount chroot." >&2
+    exit 1
+fi
+
+mkdir -p "$WORK" "$RELEASE_OUT"
+
+echo "=== [1/7] Preparing Alpine 3.21 aarch64 base rootfs ==="
+if [ ! -s "$ALPINE_TAR" ]; then
+    LATEST=$(curl -sL "https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/aarch64/latest-releases.yaml" \
+        | awk '/file: alpine-minirootfs-.*-aarch64.tar.gz/{print $2; exit}')
+    curl -fL "https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/aarch64/$LATEST" -o "$ALPINE_TAR"
+fi
+
+rm -rf "$ROOTFS"
+mkdir -p "$ROOTFS"
+tar -xzf "$ALPINE_TAR" -C "$ROOTFS"
+
+echo "=== [2/7] Fetching native x86_64 apk.static for fast QEMU-free aarch64 rootfs ==="
+APK_STATIC="$WORK/apk.static"
+if [ ! -x "$APK_STATIC" ]; then
+    curl -fLs "https://dl-cdn.alpinelinux.org/alpine/v3.21/main/x86_64/APKINDEX.tar.gz" -o "$WORK/APKINDEX.tar.gz"
+    APK_PKG=$(tar -xzOf "$WORK/APKINDEX.tar.gz" APKINDEX | awk '/^P:apk-tools-static$/{f=1} f && /^V:/{print substr($0,3); f=0}')
+    echo "Downloading apk-tools-static-${APK_PKG}.apk ..."
+    curl -fLs "https://dl-cdn.alpinelinux.org/alpine/v3.21/main/x86_64/apk-tools-static-${APK_PKG}.apk" -o "$WORK/apk-tools-static.apk"
+    tar -xzf "$WORK/apk-tools-static.apk" -C "$WORK" sbin/apk.static
+    mv "$WORK/sbin/apk.static" "$APK_STATIC"
+    chmod +x "$APK_STATIC"
+fi
+
+cat > "$ROOTFS/etc/apk/repositories" <<'EOF'
+https://dl-cdn.alpinelinux.org/alpine/v3.21/main
+https://dl-cdn.alpinelinux.org/alpine/v3.21/community
+@edge https://dl-cdn.alpinelinux.org/alpine/edge/community
+EOF
+
+echo "=== [3/7] Installing production VPS + Qualcomm SM8150 packages via apk.static ==="
+"$APK_STATIC" \
+    --arch aarch64 \
+    --root "$ROOTFS" \
+    --keys-dir "$ROOTFS/etc/apk/keys" \
+    --repositories-file "$ROOTFS/etc/apk/repositories" \
+    --no-cache \
+    update
+"$APK_STATIC" \
+    --arch aarch64 \
+    --root "$ROOTFS" \
+    --keys-dir "$ROOTFS/etc/apk/keys" \
+    --repositories-file "$ROOTFS/etc/apk/repositories" \
+    --no-scripts --no-cache \
+    add \
+    alpine-base openrc busybox-openrc \
+    eudev eudev-openrc kmod \
+    e2fsprogs e2fsprogs-extra util-linux lsblk \
+    iproute2 iputils ca-certificates curl wget bash \
+    htop tmux nano jq git python3 evtest usbutils i2c-tools tzdata chrony \
+    openssh openssh-server dnsmasq wpa_supplicant dhcpcd iw \
+    nftables iptables ip6tables wireguard-tools tailscale tailscale-openrc \
+    docker docker-cli docker-cli-compose docker-openrc \
+    qbootctl qbootctl-openrc \
+    linux-firmware-ath10k \
+    rmtfs@edge tqftpserv@edge
+
+echo "=== [4/7] Installing Linux 7.0.0-hotdogb-vps kernel modules ==="
+make -C "$KERNEL_SRC" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
+    O="$KERNEL_OUT" INSTALL_MOD_PATH="$ROOTFS" INSTALL_MOD_STRIP=1 modules_install
+
+echo "=== [5/7] Compiling static hotdogb-reboot (RESTART2 bootloader/recovery) ==="
+cat > "$WORK/hotdogb-reboot.c" <<'CEOF'
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/syscall.h>
+#include <linux/reboot.h>
+
+int main(int argc, char **argv) {
+    sync();
+    if (argc >= 2 && strcmp(argv[1], "normal") != 0) {
+        if (syscall(SYS_reboot, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2,
+                    LINUX_REBOOT_CMD_RESTART2, argv[1]) != 0) {
+            perror("reboot RESTART2");
+            return 1;
+        }
+    } else {
+        if (syscall(SYS_reboot, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2,
+                    LINUX_REBOOT_CMD_RESTART, NULL) != 0) {
+            perror("reboot");
+            return 1;
+        }
+    }
+    return 0;
+}
+CEOF
+aarch64-linux-gnu-gcc -O2 -static "$WORK/hotdogb-reboot.c" -o "$ROOTFS/usr/local/bin/hotdogb-reboot"
+chmod 755 "$ROOTFS/usr/local/bin/hotdogb-reboot"
+
+echo "=== [6/7] Installing VPS config, SSH keys, OpenRC services & dashboard ==="
+echo "hotdogb-vps" > "$ROOTFS/etc/hostname"
+cat > "$ROOTFS/etc/hosts" <<'EOF'
+127.0.0.1	localhost hotdogb-vps
+::1		localhost hotdogb-vps
+EOF
+
+cat > "$ROOTFS/etc/fstab" <<'EOF'
+# Persistent ext4 rootfs (PARTNAME=userdata, LABEL=hotdogb_vps) is mounted rw by initramfs.
+# Keep passno=0 and avoid LABEL= lookups in /etc/fstab so OpenRC fsck never blocks scanning UFS LUNs.
+EOF
+
+# SSH key-only hardening + user's ed25519 key
+mkdir -p "$ROOTFS/root/.ssh"
+chmod 700 "$ROOTFS/root/.ssh"
+if [ -s "$SSH_PUBKEY" ]; then
+    cp "$SSH_PUBKEY" "$ROOTFS/root/.ssh/authorized_keys"
+    chmod 600 "$ROOTFS/root/.ssh/authorized_keys"
+    echo "Installed SSH public key from $SSH_PUBKEY"
+fi
+cat > "$ROOTFS/etc/ssh/sshd_config.d/10-vps-hardening.conf" <<'EOF'
+PermitRootLogin prohibit-password
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PubkeyAuthentication yes
+UseDNS no
+EOF
+
+# dnsmasq for USB NCM 172.16.42.1/24 (plug into any PC -> instant SSH!)
+mkdir -p "$ROOTFS/etc/dnsmasq.d"
+cat > "$ROOTFS/etc/dnsmasq.d/usb0.conf" <<'EOF'
+interface=usb0
+bind-interfaces
+dhcp-range=172.16.42.2,172.16.42.20,255.255.255.0,12h
+dhcp-option=3
+dhcp-option=6
+port=0
+EOF
+cat > "$ROOTFS/etc/dnsmasq.conf" <<'EOF'
+# Minimal dnsmasq config for OnePlus 7T USB NCM (172.16.42.1/24)
+conf-dir=/etc/dnsmasq.d,*.conf
+EOF
+mkdir -p "$ROOTFS/var/lib/misc"
+chown 101:101 "$ROOTFS/var/lib/misc" 2>/dev/null || true
+
+# Copy charge-guard, stats screen, touch controller, dash CLI, and board BDF packer
+mkdir -p "$ROOTFS/usr/local/bin"
+for f in hotdogb-charge-guard.sh hotdogb-stats-screen.sh hotdogb-touch-ctrl.py hotdogb-dash hotdogb-prepare-board.py; do
+    sed 's/\r$//' "$PORT_DIR/rootfs-overlay/usr/local/bin/$f" > "$ROOTFS/usr/local/bin/$f"
+    chmod 755 "$ROOTFS/usr/local/bin/$f"
+done
+
+# Helper: easy Wi-Fi setup command
+cat > "$ROOTFS/usr/local/bin/hotdogb-wifi-setup" <<'EOF'
+#!/bin/sh
+set -eu
+if [ "$#" -lt 2 ]; then
+    echo "Usage: hotdogb-wifi-setup <SSID> <PASSWORD>" >&2
+    exit 2
+fi
+SSID="$1"
+PSK="$2"
+mkdir -p /etc/wpa_supplicant
+cat > /etc/wpa_supplicant/wpa_supplicant.conf <<WEOF
+ctrl_interface=/var/run/wpa_supplicant
+update_config=1
+country=US
+WEOF
+wpa_passphrase "$SSID" "$PSK" >> /etc/wpa_supplicant/wpa_supplicant.conf
+chmod 600 /etc/wpa_supplicant/wpa_supplicant.conf
+rc-service hotdogb-wifi restart || true
+echo "Wi-Fi configured for SSID '$SSID'. Check: ip -4 addr show wlan0"
+EOF
+chmod 755 "$ROOTFS/usr/local/bin/hotdogb-wifi-setup"
+
+# OpenRC service 1: hotdogb-firstboot (expand 97 GiB rootfs + extract real HD1901 modem/Wi-Fi firmware)
+cat > "$ROOTFS/etc/init.d/hotdogb-firstboot" <<'EOF'
+#!/sbin/openrc-run
+description="OnePlus 7T first-boot rootfs resize & vendor firmware sync"
+
+depend() {
+    need localmount
+    before hotdogb-wifi
+}
+
+find_part_by_name() {
+    target="$1"
+    for u in /sys/class/block/*/uevent; do
+        [ -r "$u" ] || continue
+        if grep -qx "PARTNAME=$target" "$u" 2>/dev/null; then
+            devname=$(awk -F= '/^DEVNAME=/{print $2}' "$u")
+            [ -b "/dev/$devname" ] && { echo "/dev/$devname"; return 0; }
+        fi
+    done
+    return 1
+}
+
+start() {
+    ebegin "Running hotdogb firstboot checks"
+    if [ ! -f /var/lib/hotdogb-resized ]; then
+        ROOT_DEV=$(find_part_by_name userdata || true)
+        if [ -n "$ROOT_DEV" ] && [ -b "$ROOT_DEV" ]; then
+            resize2fs "$ROOT_DEV" >/var/log/hotdogb-firstboot.log 2>&1 || true
+            mkdir -p /var/lib
+            touch /var/lib/hotdogb-resized
+        fi
+    fi
+
+    FW_DST="/lib/firmware/qcom/sm8150/oneplus/hotdogb"
+    ATH_DST="/lib/firmware/ath10k/WCN3990/hw1.0"
+    MODEM_DEV=$(find_part_by_name modem_b || find_part_by_name modem_a || true)
+    if [ ! -f "$FW_DST/modem.mdt" ] && [ -n "$MODEM_DEV" ] && [ -b "$MODEM_DEV" ]; then
+        mkdir -p /mnt/modem_ro "$FW_DST" "$ATH_DST"
+        if mount -o ro "$MODEM_DEV" /mnt/modem_ro 2>/dev/null; then
+            for f in /mnt/modem_ro/image/modem.* /mnt/modem_ro/image/mba* \
+                     /mnt/modem_ro/image/wlanmdsp.mbn /mnt/modem_ro/image/bdwlan* \
+                     /mnt/modem_ro/image/data.msc /mnt/modem_ro/image/modem*.jsn; do
+                [ -f "$f" ] && cp -f "$f" "$FW_DST/" 2>/dev/null || true
+            done
+            [ -f "$FW_DST/wlanmdsp.mbn" ] && cp -f "$FW_DST/wlanmdsp.mbn" "$ATH_DST/wlanmdsp.mbn"
+            umount /mnt/modem_ro 2>/dev/null || true
+            rm -f "$ATH_DST/board-2.bin.zst"
+            [ -x /usr/local/bin/hotdogb-prepare-board.py ] && python3 /usr/local/bin/hotdogb-prepare-board.py >/dev/null 2>&1 || true
+        fi
+    fi
+    if [ ! -f /var/lib/hotdogb-triggers-done ]; then
+        /bin/busybox --install -s >/dev/null 2>&1 || true
+        update-ca-certificates >/dev/null 2>&1 || true
+        depmod -a >/dev/null 2>&1 || true
+        [ -f /etc/ssh/ssh_host_ed25519_key ] || ssh-keygen -A >/dev/null 2>&1 || true
+        mkdir -p /var/lib
+        touch /var/lib/hotdogb-triggers-done
+    fi
+    eend 0
+}
+EOF
+chmod 755 "$ROOTFS/etc/init.d/hotdogb-firstboot"
+
+# OpenRC service 2: hotdogb-usb-gadget (composite NCM 172.16.42.1 + ACM ttyGS0)
+cat > "$ROOTFS/etc/init.d/hotdogb-usb-gadget" <<'EOF'
+#!/sbin/openrc-run
+description="OnePlus 7T composite USB gadget (NCM 172.16.42.1 + ACM ttyGS0)"
+
+depend() {
+    need localmount
+    provide net
+    before sshd dnsmasq
+}
+
+start() {
+    ebegin "Starting hotdogb USB NCM+ACM gadget"
+    mountpoint -q /sys/kernel/config || mount -t configfs none /sys/kernel/config 2>/dev/null || true
+    G=/sys/kernel/config/usb_gadget/g1
+    if [ ! -d "$G" ]; then
+        mkdir -p "$G"
+        echo 0x1d6b > "$G/idVendor"
+        echo 0x0104 > "$G/idProduct"
+        echo 0x0200 > "$G/bcdUSB"
+        echo 0x0700 > "$G/bcdDevice"
+        echo 0xEF > "$G/bDeviceClass"
+        echo 0x02 > "$G/bDeviceSubClass"
+        echo 0x01 > "$G/bDeviceProtocol"
+        mkdir -p "$G/strings/0x409"
+        echo "hotdogb-7.0" > "$G/strings/0x409/serialnumber"
+        echo "OnePlus7T-Linux" > "$G/strings/0x409/manufacturer"
+        echo "hotdogb VPS" > "$G/strings/0x409/product"
+        mkdir -p "$G/configs/c.1/strings/0x409"
+        echo "NCM+ACM" > "$G/configs/c.1/strings/0x409/configuration"
+        echo 500 > "$G/configs/c.1/MaxPower"
+        mkdir -p "$G/functions/ncm.usb0"
+        mkdir -p "$G/functions/acm.GS0"
+        ln -sf "$G/functions/ncm.usb0" "$G/configs/c.1/"
+        ln -sf "$G/functions/acm.GS0" "$G/configs/c.1/"
+    fi
+    # Wait up to 5s for UDC (a600000.usb) to finish probing
+    UDC=""
+    for i in 1 2 3 4 5; do
+        UDC=$(ls /sys/class/udc 2>/dev/null | head -n 1 || true)
+        [ -n "$UDC" ] && break
+        sleep 1
+    done
+    if [ -n "$UDC" ] && [ -z "$(cat "$G/UDC" 2>/dev/null)" ]; then
+        echo "$UDC" > "$G/UDC" || true
+        sleep 1
+    fi
+    ip link set lo up 2>/dev/null || true
+    if ip link show usb0 >/dev/null 2>&1; then
+        ip addr replace 172.16.42.1/24 dev usb0 2>/dev/null || true
+        ip link set usb0 up 2>/dev/null || true
+    fi
+    eend 0
+}
+EOF
+chmod 755 "$ROOTFS/etc/init.d/hotdogb-usb-gadget"
+
+# OpenRC service 3: hotdogb-wifi (ordered Qualcomm rmtfs -> MPSS -> ath10k_snoc -> wlan0)
+cat > "$ROOTFS/etc/init.d/hotdogb-wifi" <<'EOF'
+#!/sbin/openrc-run
+description="OnePlus 7T WCN3990 Wi-Fi bringup (rmtfs -> MPSS -> ath10k_snoc)"
+
+depend() {
+    need localmount hotdogb-firstboot
+}
+
+start() {
+    ebegin "Starting Qualcomm rmtfs, MPSS, and WCN3990 Wi-Fi"
+    modprobe qrtr 2>/dev/null || true
+    modprobe qrtr_smd 2>/dev/null || true
+
+    # Start rmtfs and tqftpserv in background if installed
+    if command -v rmtfs >/dev/null 2>&1 && ! pgrep -x rmtfs >/dev/null 2>&1; then
+        rmtfs -r -P -s >/var/log/rmtfs.log 2>&1 &
+    fi
+    if command -v tqftpserv >/dev/null 2>&1 && ! pgrep -x tqftpserv >/dev/null 2>&1; then
+        tqftpserv >/var/log/tqftpserv.log 2>&1 &
+    fi
+    sleep 2
+
+    modprobe qcom_q6v5_mss 2>/dev/null || true
+    sleep 3
+    modprobe ath10k_snoc 2>/dev/null || true
+    sleep 2
+
+    if ip link show wlan0 >/dev/null 2>&1; then
+        ip link set wlan0 up 2>/dev/null || true
+        if [ -s /etc/wpa_supplicant/wpa_supplicant.conf ]; then
+            killall wpa_supplicant 2>/dev/null || true
+            wpa_supplicant -B -i wlan0 -c /etc/wpa_supplicant/wpa_supplicant.conf >/var/log/wpa.log 2>&1 || true
+            dhcpcd -b wlan0 >/var/log/dhcpcd.log 2>&1 || true
+        fi
+    fi
+    # Also auto-DHCP on any attached USB-C Ethernet dock (eth0)
+    if ip link show eth0 >/dev/null 2>&1; then
+        ip link set eth0 up 2>/dev/null || true
+        dhcpcd -b eth0 >/var/log/dhcpcd-eth0.log 2>&1 || true
+    fi
+    eend 0
+}
+EOF
+chmod 755 "$ROOTFS/etc/init.d/hotdogb-wifi"
+
+# OpenRC service 4: hotdogb-charge-guard (50-60% battery cap + 45 C cutoff)
+cat > "$ROOTFS/etc/init.d/hotdogb-charge-guard" <<'EOF'
+#!/sbin/openrc-run
+description="OnePlus 7T 24/7 VPS battery charge limiter (50-60% + 45C thermal cutoff)"
+command="/usr/local/bin/hotdogb-charge-guard.sh"
+command_background="yes"
+pidfile="/run/hotdogb-charge-guard.pid"
+output_log="/var/log/hotdogb-charge-guard.log"
+error_log="/var/log/hotdogb-charge-guard.log"
+
+depend() {
+    need localmount
+}
+EOF
+chmod 755 "$ROOTFS/etc/init.d/hotdogb-charge-guard"
+
+# OpenRC service 5: hotdogb-stats-screen (1080x2400 live dashboard + S3706A touch)
+cat > "$ROOTFS/etc/init.d/hotdogb-stats-screen" <<'EOF'
+#!/sbin/openrc-run
+description="OnePlus 7T 1080x2400 live VPS stats dashboard + S3706A touch"
+command="/usr/local/bin/hotdogb-stats-screen.sh"
+command_background="yes"
+pidfile="/run/hotdogb-stats-screen.pid"
+output_log="/var/log/hotdogb-stats-screen.log"
+error_log="/var/log/hotdogb-stats-screen.log"
+
+depend() {
+    need localmount hotdogb-usb-gadget
+}
+EOF
+chmod 755 "$ROOTFS/etc/init.d/hotdogb-stats-screen"
+
+# Early non-blocking root shell on USB serial (ttyGS0) with -L local line (no DCD hang) + controlling TTY
+cat > "$ROOTFS/usr/local/bin/hotdogb-early-shell.sh" <<'EOF'
+#!/bin/sh
+(
+    while true; do
+        if [ -c /dev/ttyGS0 ]; then
+            setsid /sbin/getty -L -n -l /bin/sh 115200 ttyGS0 vt100
+        fi
+        sleep 1
+    done
+) </dev/null >/dev/null 2>&1 &
+exit 0
+EOF
+chmod 755 "$ROOTFS/usr/local/bin/hotdogb-early-shell.sh"
+
+# Enable early ttyGS0 shell at top of /etc/inittab (keep tty1 clean for stats screen)
+sed -i 's|^tty1::|#tty1::|' "$ROOTFS/etc/inittab"
+sed -i '/ttyGS0/d' "$ROOTFS/etc/inittab"
+sed -i '1i ::sysinit:/usr/local/bin/hotdogb-early-shell.sh' "$ROOTFS/etc/inittab"
+
+# Ensure Docker bridge/NAT, firewall, and S3706A touch modules load cleanly at boot
+for m in bridge br_netfilter nf_conntrack nft_ct nf_nat nft_masq nft_compat xt_MASQUERADE xt_addrtype xt_conntrack gpi rmi_core rmi_i2c; do
+    grep -qx "$m" "$ROOTFS/etc/modules" || echo "$m" >> "$ROOTFS/etc/modules"
+done
+
+# Enable Docker cgroupv2 cleanly + nftables skeleton
+mkdir -p "$ROOTFS/etc/docker"
+cat > "$ROOTFS/etc/docker/daemon.json" <<'EOF'
+{
+  "storage-driver": "overlay2",
+  "log-driver": "json-file",
+  "log-opts": { "max-size": "10m", "max-file": "3" }
+}
+EOF
+
+# Clean Docker-safe nftables firewall (uses dedicated table inet vps_filter so Docker chains stay intact)
+cat > "$ROOTFS/etc/nftables.nft" <<'EOF'
+#!/usr/sbin/nft -f
+table inet vps_filter
+delete table inet vps_filter
+
+table inet vps_filter {
+    chain input {
+        type filter hook input priority 0; policy drop;
+        iifname "lo" accept
+        ct state established,related accept
+        ip protocol icmp accept
+        ip6 nexthdr icmpv6 accept
+        tcp dport 22 accept
+        iifname "usb0" udp dport { 67, 68 } accept
+        iifname "tailscale0" accept
+    }
+    chain forward {
+        type filter hook forward priority 0; policy accept;
+    }
+    chain output {
+        type filter hook output priority 0; policy accept;
+    }
+}
+EOF
+chmod 600 "$ROOTFS/etc/nftables.nft"
+
+# SSH host keys: generate per-device on first boot for PUBLIC_RELEASE=1 (never ship shared private keys!)
+mkdir -p "$ROOTFS/etc/ssh" "$ROOTFS/etc/runlevels"/{sysinit,boot,default,shutdown}
+if [ "$PUBLIC_RELEASE" != "1" ]; then
+    for kt in rsa ecdsa ed25519; do
+        kf="$ROOTFS/etc/ssh/ssh_host_${kt}_key"
+        rm -f "$kf" "${kf}.pub"
+        ssh-keygen -q -t "$kt" -N "" -f "$kf"
+    done
+else
+    rm -f "$ROOTFS/etc/ssh/ssh_host_"* "$ROOTFS/root/.ssh/authorized_keys"
+fi
+
+add_svc() {
+    local svc="$1" rl="$2"
+    if [ -e "$ROOTFS/etc/init.d/$svc" ]; then
+        ln -sf "/etc/init.d/$svc" "$ROOTFS/etc/runlevels/$rl/$svc"
+    else
+        echo "  (note: init script $svc not present, skipping)"
+    fi
+}
+
+# Qualcomm APSS hardware watchdog feeder (triggers automatic SoC reset -> ABL A/B rollback on kernel hang)
+cat > "$ROOTFS/etc/init.d/hotdogb-watchdog" <<'WEOF'
+#!/sbin/openrc-run
+description="Qualcomm APSS hardware watchdog feeder for automatic Slot A/B rollback"
+command="/sbin/watchdog"
+command_args="-F -T 45 -t 15 /dev/watchdog"
+command_background="yes"
+pidfile="/run/hotdogb-watchdog.pid"
+
+depend() {
+    need devfs
+}
+
+start_pre() {
+    [ -c /dev/watchdog ] || return 1
+}
+WEOF
+chmod 755 "$ROOTFS/etc/init.d/hotdogb-watchdog"
+
+# Health-gated A/B slot commit (only calls qbootctl -m once UFS rw + sshd + net are verified live!)
+cat > "$ROOTFS/etc/init.d/qbootctl" <<'QEOF'
+#!/sbin/openrc-run
+description="Health-gated Android A/B slot commit via qbootctl"
+
+depend() {
+    need localmount hotdogb-usb-gadget sshd
+}
+
+start() {
+    ebegin "Verifying VPS health before committing active A/B slot"
+    # 1. Verify rootfs is writable
+    if ! touch /run/.ab-ok 2>/dev/null || ! touch /var/lib/.ab-rw-check 2>/dev/null; then
+        eend 1 "Rootfs not writable; refusing to commit A/B slot!"
+        return 1
+    fi
+    rm -f /var/lib/.ab-rw-check
+    # 2. Wait up to 15s for sshd + usb0/wlan0
+    ok=0
+    for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+        if (pidof sshd >/dev/null 2>&1 || [ -s /run/sshd.pid ]) && (ip link show usb0 >/dev/null 2>&1 || ip link show wlan0 >/dev/null 2>&1); then
+            ok=1
+            break
+        fi
+        sleep 1
+    done
+    if [ "$ok" -eq 1 ]; then
+        /usr/bin/qbootctl -m >/dev/null 2>&1 || true
+        eend 0
+    else
+        eend 1 "Health check failed; leaving A/B slot uncommitted for automatic rollback!"
+        return 1
+    fi
+}
+QEOF
+chmod 755 "$ROOTFS/etc/init.d/qbootctl"
+
+for s in devfs dmesg sysfs procfs cgroups udev udev-trigger hotdogb-watchdog; do add_svc "$s" sysinit; done
+for s in root localmount loopback modules hostname bootmisc sysctl swclock seedrng syslog hotdogb-usb-gadget dnsmasq sshd; do add_svc "$s" boot; done
+for s in hotdogb-firstboot qbootctl nftables chronyd hotdogb-wifi docker hotdogb-charge-guard hotdogb-stats-screen; do add_svc "$s" default; done
+for s in mount-ro killprocs savecache; do add_svc "$s" shutdown; done
+
+# Show OpenRC boot status on tty0 and persist /var/log/rc.log
+sed -i 's/^#*rc_verbose=.*/rc_verbose=yes/' "$ROOTFS/etc/rc.conf" 2>/dev/null || echo "rc_verbose=yes" >> "$ROOTFS/etc/rc.conf"
+sed -i 's/^#*rc_logger=.*/rc_logger="YES"/' "$ROOTFS/etc/rc.conf" 2>/dev/null || echo 'rc_logger="YES"' >> "$ROOTFS/etc/rc.conf"
+
+# Ensure root CA bundle, docker group, and sshd privilege-separation dir exist
+mkdir -p "$ROOTFS/var/empty" "$ROOTFS/run/openrc" "$ROOTFS/var/log"
+grep -q "^docker:" "$ROOTFS/etc/group" || echo "docker:x:102:root" >> "$ROOTFS/etc/group"
+grep -q "^sshd:" "$ROOTFS/etc/passwd" || echo "sshd:x:22:22:sshd:/dev/null:/sbin/nologin" >> "$ROOTFS/etc/passwd"
+grep -q "^sshd:" "$ROOTFS/etc/group" || echo "sshd:x:22:" >> "$ROOTFS/etc/group"
+grep -q "^dnsmasq:" "$ROOTFS/etc/passwd" || echo "dnsmasq:x:101:101:dnsmasq:/var/empty:/sbin/nologin" >> "$ROOTFS/etc/passwd"
+grep -q "^dnsmasq:" "$ROOTFS/etc/group" || echo "dnsmasq:x:101:" >> "$ROOTFS/etc/group"
+grep -q "^chrony:" "$ROOTFS/etc/passwd" || echo "chrony:x:123:123:chrony:/var/log/chrony:/sbin/nologin" >> "$ROOTFS/etc/passwd"
+grep -q "^chrony:" "$ROOTFS/etc/group" || echo "chrony:x:123:" >> "$ROOTFS/etc/group"
+
+# Also trigger first-boot update-ca-certificates & busybox applet links cleanly on real aarch64 CPU
+cat >> "$ROOTFS/etc/init.d/hotdogb-firstboot" <<'FBEOF'
+
+# Note: busybox --install -s and update-ca-certificates run on first boot if needed
+FBEOF
+rm -rf "$ROOTFS/var/cache/apk/"*
+
+echo "=== [7/7] Packing sparse ext4 rootfs image (LABEL=hotdogb_vps) ==="
+rm -f "$RAW_EXT4" "$RELEASE_OUT/hotdogb-vps-rootfs.simg"
+truncate -s "${IMG_SIZE_MB}M" "$RAW_EXT4"
+mke2fs -t ext4 -L hotdogb_vps -b 4096 -d "$ROOTFS" "$RAW_EXT4"
+e2fsck -fy "$RAW_EXT4" || true
+img2simg "$RAW_EXT4" "$RELEASE_OUT/hotdogb-vps-rootfs.simg"
+
+echo "=== PERSISTENT VPS ROOTFS READY ==="
+ls -lh "$RAW_EXT4" "$RELEASE_OUT/hotdogb-vps-rootfs.simg"
+sha256sum "$RELEASE_OUT/hotdogb-vps-rootfs.simg"

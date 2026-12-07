@@ -1,0 +1,55 @@
+# AI / Agent & local instruction files
+AGENTS.md
+GEMINI.md
+CLAUDE.md
+.gemini/
+.agent/
+.cursor/
+.claude/
+.codex/
+
+# Environment & credentials
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.pub
+id_ed25519*
+id_rsa*
+authorized_keys
+wpa_supplicant.conf
+
+# Build outputs, kernel binaries & flashable images (distributed via GitHub Releases)
+out/
+build/
+work/
+scratch/
+backups/
+release/
+*.img
+*.simg
+*.ext4
+*.bin
+*.dtb
+*.dtbo
+*.ko
+*.cpio
+*.cpio.gz
+*.tar.gz
+*.tar.xz
+*.zst
+Image
+Image-*
+vmlinux*
+
+# Logs, media & OS clutter
+*.log
+*.jpg
+*.jpeg
+*.png
+*.mp4
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db

@@ -1,0 +1,41 @@
+#!/bin/sh
+# Runtime CLI for the OnePlus 7T 1080x2400 OLED VPS Dashboard
+set -eu
+CONF="/etc/hotdogb-dash.conf"
+PAGE="/run/hotdogb-dash-page"
+[ -f "$CONF" ] || printf 'DASH_TITLE="OnePlus 7T (hotdogb) - Linux 7.0 VPS"\nREFRESH_SEC=3\nIDLE_SLEEP_SEC=60\nCUSTOM_SCRIPT=""\n' > "$CONF"
+
+case "${1:-help}" in
+  page)    echo "${2:-0}" > "$PAGE"; echo "Switched dashboard to page ${2:-0}" ;;
+  sleep)   echo "blank" > "$PAGE"; echo "OLED screen sleeping (pure black). Tap screen or run 'hotdogb-dash wake' to wake." ;;
+  wake)    echo "${2:-0}" > "$PAGE"; echo "OLED screen awake (page ${2:-0})" ;;
+  timeout)
+    val="${2:-60}"
+    sed -i "s/^IDLE_SLEEP_SEC=.*/IDLE_SLEEP_SEC=$val/" "$CONF"
+    grep -q "^IDLE_SLEEP_SEC=" "$CONF" || echo "IDLE_SLEEP_SEC=$val" >> "$CONF"
+    echo "Updated IDLE_SLEEP_SEC=$val (live, no restart needed; 0=always on)"
+    ;;
+  refresh)
+    val="${2:-3}"
+    sed -i "s/^REFRESH_SEC=.*/REFRESH_SEC=$val/" "$CONF"
+    grep -q "^REFRESH_SEC=" "$CONF" || echo "REFRESH_SEC=$val" >> "$CONF"
+    echo "Updated REFRESH_SEC=$val"
+    ;;
+  title)
+    shift
+    sed -i "s|^DASH_TITLE=.*|DASH_TITLE=\"$*\"|" "$CONF"
+    echo "Updated DASH_TITLE=\"$*\""
+    ;;
+  custom)
+    val="${2:-}"
+    sed -i "s|^CUSTOM_SCRIPT=.*|CUSTOM_SCRIPT=\"$val\"|" "$CONF"
+    echo "Updated CUSTOM_SCRIPT=\"$val\""
+    ;;
+  status)
+    echo "Active page: $(cat "$PAGE" 2>/dev/null || echo 0)"
+    cat "$CONF"
+    ;;
+  *)
+    echo "Usage: hotdogb-dash {page 0..3 | sleep | wake | timeout <sec|0> | refresh <sec> | title <text> | custom <script|''> | status}"
+    ;;
+esac

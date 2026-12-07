@@ -1,0 +1,182 @@
+# OnePlus 7T (`hotdogb` / `HD1901`) — Mainline Linux 7.0 VPS Tracker & Engineering Log
+
+> **Project Goal & Target End-State**
+> Turn our **OnePlus 7T (`HD1901`, `hotdogb`, Qualcomm SM8150-AC, 8 cores / 8 GB RAM / 128 GB UFS)** into a **standalone, bare-metal Mainline Linux 7.0 VPS** ready to configure for any server workload:
+> 1. **Standalone Boot:** Powers on and reboots directly from OnePlus ABL into Mainline Linux 7.0 on UFS (no Android, no Termux/chroot, no PC tethered).
+> 2. **Production Linux Server OS:** Persistent ARM64 Linux rootfs (Alpine/postmarketOS or Debian) with SSH over LAN (Wi-Fi + optional USB-C Ethernet dock), WireGuard/Tailscale, native Docker/Podman, `nftables`, and full `cgroups`/namespaces.
+> 3. **24/7 Plugged-In Battery Safety:** Automatic charge-limit daemon (`bq27411` gauge + `pm8150b` SMB5 charger) capping battery charge at **50–60%** with a **45 °C** thermal cutoff to prevent battery swelling.
+> 4. **Built-In Live Stats Screen + Touch:** 1080×2400 screen (`simpledrm` or native DSI) + Synaptics S3706A touchscreen displaying live VPS stats (IP, CPU/RAM/temps, battery %, running containers) with touch controls.
+> 5. **Reversible Recovery:** Original LineageOS 23.2 `boot_b`, `dtbo_b`, and `vbmeta_b` preserved in `40-mainline-linux/backups/HD1901/` for 1-minute rollback.
+
+---
+
+## 0. Live Project Tracker
+
+### Milestones
+- [x] **M0 — Environment & Backups:** Cloned `pmaports`, `hotdog-linux-bringup`, `hotdogb-linux`, and `linux-7.0` (`v7.0.0-sm8150`); fixed Windows 11 USB ADB (`DeviceInterfaceGUIDs`) & Fastboot (`18D1:D00D`); backed up live `boot_b.img`, `dtbo_b.img`, `vbmeta_b.img`, partition table, and firmware manifest.
+- [x] **M1a — Linux 7.0.0 Kernel, HD1901 DTS & No-Op DTBO Build:** Compiled `7.0.0-hotdogb-vps` (`Image`, `sm8150-oneplus-hotdogb.dtb`, modules), offline-verified `dtbo_b-hotdogb-noop.img` (`fdtoverlay` + `avbtool`), packed Alpine 3.21 diagnostic header-v2 `boot.img`.
+- [x] **M1b — First Direct ABL Boot Proof (`boot_b`):** Confirmed ABL enters `primary_entry` (white canary bar visible on webcam!), boots Linux `7.0.0-hotdogb-vps` directly from OnePlus ABL, initializes DWC3 USB gadget (`0525:a4a2`), and stays up without Android/kexec/EDK2. Next: Test #7 disables built-in `CONFIG_USB_ETH` (`g_ether`) so `configfs` NCM (`172.16.42.1`) + ACM (`ttyGS0`) come up cleanly.
+- [x] **M2 — Hardware Bring-Up Verification (Complete):** Verified live on Linux `7.0.0-hotdogb-vps+`: 8 cores, 7,407 MB RAM, all 6 UFS LUNs (`HS-G3`, `UFS_PM_LVL_0`, 177 MB/s sustained fsync writes, 0 errors), composite USB NCM (`172.16.42.1`, auto-DHCP, `<1ms` ping, 426 Mbps) + ACM (`COM10`), WCN3990 Wi-Fi (`ath10k_snoc` `wlan0` scanning real 2.4/5 GHz networks with phone's own packed `board-2.bin`), 1080×2400 OLED screen (`simpledrm` + `&dispcc` disabled), Synaptics S3706A touchscreen (`event2`, fw `3078966`), `bq27411-0` fuel gauge, `pm8150b-charger` SMB5 live hardware charge-cutoff, `fsa4480` (`i2c4`), and Power/Volume keys (`event0`/`event1`).
+- [x] **M3 — Persistent VPS Rootfs on UFS (Verified Cold Boot):** Standalone Alpine Linux 3.21 ARM64 rootfs on `PARTNAME=userdata` (`LABEL=hotdogb_vps`, auto-expanded to **95.7 GB / 91.2 GB free**), Ed25519 key-only OpenSSH, `dnsmasq`, `nftables`, `qbootctl` (`SLOT _b: Marked boot successful`), native **Docker 27.3.1** (`overlay2` + `cgroupfs v2` + `nft_compat`, live ARM64 container verified!), WireGuard/Tailscale, `hotdogb-wifi`, and `hotdogb-reboot` (`RESTART2`). Verified 100% of OpenRC services `[ started ]` across a full standalone cold reboot!
+- [x] **M4 — 24/7 Battery Safety & Dynamic OLED Stats Dashboard (Verified Live):** `hotdogb-charge-guard` actively holding `pm8150b-charger` at `Discharging` (`online=0`) above 60% (50–60% window + 45 °C cutoff, verified dropping from 100%/4.45V → 99%/4.25V with USB/SSH live); notch-aligned 1080×2400 OLED dashboard (`hotdogb-stats-screen` + `hotdogb-touch-ctrl.py` + `hotdogb-dash` runtime CLI) with live `/etc/hotdogb-dash.conf` hot-reload, automatic OLED burn-in sleep (`IDLE_SLEEP_SEC=60`), and instant wake on touch / Power / Volume keys!
+
+### Engineering & Test Log
+| Date / Run | Artifact / Change | Observed Result | Root Cause & Next Action |
+| :--- | :--- | :--- | :--- |
+| **2026-12-06 / Test #1** | `boot-hotdogb-7.0-test-raw.img` (57 MiB, stock `dtbo_b`) via `fastboot boot` | `Booting OKAY [0.081s]`, bounced cleanly back to Fastboot ~3s later | Stock `dtbo_b` `18865` overlay fails `FDT_ERR_NOTFOUND` on mainline DTB; also disabled `CONFIG_RAID6_PQ_BENCHMARK`, trimmed `Image` + initramfs (44 MiB), added first-instruction APSS WDT disable + 1080px white canary bar, and built `dtbo_b-hotdogb-noop.img` (`33bacdd8...`). |
+| **2026-12-06 / Test #2** | `dtbo_b-hotdogb-noop.img` flashed to `dtbo_b` + `boot-hotdogb-7.0-test-raw.img` (44 MiB, `Image` 39 MiB, `RANDOMIZE_BASE=y`) via `fastboot boot` | Did **not** bounce to Fastboot (DTBO passed!); rebooted into LineageOS Recovery (`18D1:D001`, ADB `unauthorized`) | Auditing `validate-mainline616-build.sh` revealed two hard ABL contracts violated by Test #2: (1) uncompressed `Image` was 39 MiB — **12 MiB over ABL's `0x01AD0000` (26.8 MiB) direct-entry ceiling**, overlapping `dtb_offset` (`0x01f00000` = 31 MiB); (2) `CONFIG_RANDOMIZE_BASE` (KASLR) was enabled. Switched base `.config` to `config-oneplus-hotdog-mainline616.aarch64`, forced `.quad 0x01ad0000` + hard build-size check (`<= 28114944` B), disabled `RANDOMIZE_BASE`, enabled `QCOM_WDT=y`, added `ufs-qcom` DMA32 patch, and switched QUP/I2C to FIFO mode (`/delete-property/ iommus` + `dmas`) with `fsa_usbc_ana_en` (`gpio100`). |
+| **2026-12-06 / Test #3** | ABL-contract-verified `7.0.0-hotdogb-vps` (`Image` 25,243,656 B <= `0x01AD0000`, `RANDOMIZE_BASE=n`, `QCOM_WDT=y`, `ufs-qcom` DMA32, FIFO I2C) via `fastboot boot` (raw & AVB) | Raw bounced to Fastboot; AVB returned `Failed to load/authenticate boot image: Load Error` | Confirmed `hotdog-linux-bringup`'s finding: OnePlus 7T-series ABL rejects `fastboot boot` for mainline/AVB images; direct boot tests must flash the AVB-footed image to `boot_b` (keeping full 96 MiB `backups/HD1901/boot_b.img` + untouched slot A for instant rollback). |
+| **2026-12-06 / Test #4** | Flashed `boot-hotdogb-7.0-test-avb.img` (`os_patch_level=2026-02`) to `boot_b` + `dtbo_b-hotdogb-noop.img` (`2248561` B, unaligned) | Webcam (`DSHOW 1`) showed OnePlus red `"The current image(boot/recovery) have been destroyed"` screen at +5s | Two exact packaging bugs found via binary diff against `backups/HD1901/`: (1) `dtbo_b-hotdogb-noop.img` was **not 4096-byte page-aligned** (`2248561 % 4096 != 0`) and lacked `com.android.build.dtbo.fingerprint`; (2) `boot.img` had `os_patch_level=2026-02` (rollback vs `2026-10` on device). Fixed both (`2248704` B = exact 549×4096 + `osver=0` matching `hotdog-linux-bringup`). |
+| **2026-12-06 / Test #5** | Fixed 4096-aligned `dtbo_b-hotdogb-noop.img` (`1105b4cc...`) + `osver=0` `boot-hotdogb-7.0-test-avb.img` + `fastboot set_active b` | **No red screen!** Cleanly bounced back to Fastboot (`slot-retry-count:b` 7 → 6) in ~3s | Fixed red screen! Diffing live `HD1901` `boot_b.img` + `hotdog-linux-bringup` found two exact remaining gaps: (1) `qcom,msm-id` needed `<361 0x20000>` (`0x169`, SM8150P / Snapdragon 855+) alongside `<339 0x20000>`; (2) ABL requires stock-derived filtered `dtbo_b` (`filter-dtbo-overlay.py` dropping `fragment@46/59/60`), not pure empty no-op DTBO. |
+| **2026-12-07 / Test #6** | `dtbo_b-hotdogb-filtered.img` (`c5bb7db1...`) + updated DTB (`qcom,msm-id` 339 + 361) + `boot-hotdogb-7.0-test-avb.img` | **BREAKTHROUGH — DIRECT MAINLINE LINUX 7.0.0 BOOT!** White `primary_entry` canary bar visible on webcam (`test6_t10.jpg`) + Linux USB gadget `VID_0525&PID_A4A2` (`g_ether`) enumerated live on Windows! | Built-in `CONFIG_USB_ETH=y` (`g_ether`) grabbed UDC `a600000.usb` before `/init` could bind our `configfs` NCM+ACM gadget. Disabled `CONFIG_USB_ETH` and added composite IAD (`0x1d6b:0x0104`, `EF/02/01`) for native Windows 11 NCM (`172.16.42.1`) + ACM (`ttyGS0`) in Test #7. |
+| **2026-12-07 / Test #7** | `boot-hotdogb-7.0-test-avb.img` (`CONFIG_USB_ETH=n`, composite `1d6b:0104` NCM+ACM) | **FULL LIVE LINUX 7.0.0 SHELL + 426 Mbps USB NCM!** Verified `Linux 7.0.0-hotdogb-vps+`, 8 cores, 7407 MB RAM, all 6 UFS LUNs, `/dev/sde31` `modem_b` firmware, `bq27411-0` (`100%`, `4.45 V`, `27.4 °C`), `pm8150b-charger` live hardware charge-cutoff (`Unknown`→`Discharging`/`online=0`, USB stayed UP!), `fsa4480`, Power/Vol keys. | Live `dmesg` pinpointed the 2 remaining DTS fixes: (1) `simpledrm` `-12` needed `no-map;` restored on `fb_mem`; (2) `i2c17` S3706A touch needed `gpi_dma2` + `qupv3_id_2` `iommus` + `i2c17` `dmas` (GPI DMA mode). Applied both fixes and built standalone `boot-hotdogb-7.0-vps-avb.img` + persistent Alpine 3.21 ARM64 `hotdogb-vps-rootfs.simg`. |
+| **2026-12-07 / VPS #1–#8** | Persistent UFS rootfs bring-up (`PARTNAME=userdata`, dynamic sysfs lookup, `0008` 128-byte kmalloc DMA alignment, `0010` Samsung `KLUDG4UHDB-B2D1` VPD, `QCOM_GPI_DMA=m` / `RMI4_I2C=m`, QEMU-free native `apk.static`) | 1080×2400 `simpledrm` display verified (8 Tux penguins, canary bar removed); UFS mounted `PARTNAME=userdata` cleanly and `switch_root`ed into Alpine OpenRC! | Offline audit caught missing `provide net` in `hotdogb-usb-gadget`, `fsck` `LABEL=` passno=1 in `/etc/fstab`, and late `ttyGS0` getty. Fixed all three. |
+| **2026-12-07 / VPS #9–#10** | Fixed OpenRC `provide net`, `/etc/fstab` passno=0, early `ttyGS0` shell | **Booted into persistent Alpine Linux `7.0.0-hotdogb-vps+` (`hotdogb-vps`) on UFS!** Auto-expanded `/dev/sda22` (and `/dev/sdb22` on Boot #10!) from 1.5 GiB → **95.7 GB (`91.2 GB` free)**! | Caught 3x duplicate `conf-dir` in `/etc/dnsmasq.conf` + 4 upstream `hotdogb-linux` hardware contracts: `cpuidle.off=1`, `regulator_ignore_unused`, `no_console_suspend`, `console=tty0` only (no `gs_console` contention), and `getty -L`. |
+| **2026-12-07 / VPS #11** | Added `cpuidle.off=1 regulator_ignore_unused no_console_suspend console=tty0` + clean `dnsmasq.conf` + `getty -L` | **DHCP + `<1ms` ping + TCP port 22 LIVE!** Windows got `172.16.42.11/24` automatically from `dnsmasq`, `ping 172.16.42.1` replied `<1ms` (0% loss), `sshd` accepted port 22, and dashboard flashed the screen! Then subsequent UFS reads stalled in `D`-state while `ping` stayed `<1ms`. | RAM diag shell (`5afff345...`) caught both exact root causes in live `dmesg`: (1) `ufs_qcom_set_caps()` left `Clk gate=1`, `HW_H8_ENTER_CNT=25`, `rpm_lvl=3` + HS-G4 threw `pa_err=762` / `dl_err=739`; (2) `CONFIG_SM_DISPCC_8250=y` probed `clock-controller@af00000` (`qcom,sm8150-dispcc`) at `t=0.37s` and killed ABL's live MDSS display clocks! |
+| **2026-12-07 / VPS #14–#17 (FINAL)** | Patched `ufs_qcom_set_caps()` (`UFS_PM_LVL_0`, no hibern8/clkgate) + `ufs_qcom_set_host_params()` (`UFS_HS_G3`) + `&dispcc` disabled + `CONFIG_SM_DISPCC_8250=n` (`boot_b` `2196f65f...`) + `nft_compat.ko` + `board-2.bin` (`27` BDFs) + notch-aligned `hotdogb-dash` + OLED auto-sleep | **100% PRODUCTION STANDALONE VPS VERIFIED ACROSS COLD REBOOT!** 95.7 GB UFS (177 MB/s, 0 PA/DL/hibern8 errors), SSH `<1ms`, **Docker 27.3.1** (`overlay2` + `cgroupfs v2`, live ARM64 container verified!), **WCN3990 Wi-Fi** (`wlan0` scanning real 2.4/5 GHz SSIDs), **Synaptics S3706A touch** (`event2`), **`qbootctl`** (`SLOT _b` successful), **`nftables`**, **24/7 Charge Guard** actively discharging safely toward 50–60%, and **1080×2400 OLED Dashboard** with live `hotdogb-dash` + auto-sleep + touch/key wake! | All M0–M4 deliverables complete! |
+
+---
+
+## 1. Device Baseline (Verified on Live Hardware)
+
+| Property | Verified Value |
+| :--- | :--- |
+| Model / Codename | `HD1901` / `hotdogb` (OnePlus 7T) |
+| Board Project ID | `ro.boot.prj_version = 18865` (`oplus,dtsi_no = 0x49b1`) |
+| SoC / PMICs | Qualcomm Snapdragon 855+ (`SM8150-AC`), PM8150 / PM8150B / PM8150L / PM8009 |
+| RAM / Storage | 8 GB RAM (`7618484 kB`), 128 GB UFS (`94 GB` `/data`) |
+| Bootloader State | Unlocked (`orange`), active slot **`_b`** |
+| Prior Android ROM | LineageOS 23.2 (`23.2-20261009-NIGHTLY-hotdogb`, `userdebug`, OOS 12 firmware baseline `SKQ1.211113.001`) |
+| Boot Image Contract | Android boot header **v2**, `pagesize=4096`, `kernel_offset=0x00008000`, `ramdisk_offset=0x01000000`, `tags_offset=0x00000100`, `dtb_offset=0x01f00000`, **96 MiB (`100663296` B)** partition with AVB v1.0 SHA-256 `NONE` footer |
+
+### Why Mainline Linux 7.0 Instead of LineageOS?
+* LineageOS 23.x on `hotdogb` still runs a downstream **Linux 4.14** kernel (no native Docker/Podman/LXC without custom kernel builds, no Android Virtualization Framework/pKVM, no native `systemd`, plus Android RAM/CPU overhead).
+* **Mainline Linux 7.0.0 (`v7.0.0-sm8150`)** already includes `qcom_smbx.c` (`qcom,pm8150b-charger` / SMB5), `bq27xxx_battery_i2c.c`, UFS, WCN3990 Wi-Fi, USB-C dual-role + SuperSpeed, `simpledrm`, `RMI4` touch, WireGuard, `nftables`, full `cgroups`/namespaces/OverlayFS for Docker/Podman, and direct boot straight from OnePlus ABL (no EDK II/GRUB or `kexec` chain).
+
+---
+
+## 2. Workspace Layout & Upstream References
+
+All mainline work lives under `40-mainline-linux/`:
+
+| Path | Purpose |
+| :--- | :--- |
+| `40-mainline-linux/pmaports/` | Official postmarketOS `pmaports` (`main`) — source of `linux-postmarketos-qcom-sm8150` v7.0.0 config & device references |
+| `40-mainline-linux/hotdog-linux-bringup/` | `Sr-0w/hotdog-linux-bringup` (OnePlus 7T Pro `hotdog`) — source of direct ABL boot (`head.S` APSS watchdog fix, header-v2 AVB wrapping), UFS hardirq fix, USB-C dual-role/SuperSpeed, SMB5 charging |
+| `40-mainline-linux/hotdogb-linux/` | `zhiyuHD/hotdogb-linux` (OnePlus 7T `HD1901`) — source of verified `HD1901` DTS (`bq27411` fuel gauge, Synaptics S3706A touch + IRQ backoff, `samsung,sofef03f` display, Wi-Fi/modem race notes) |
+| `40-mainline-linux/hotdogb-7.0-port/sm8150-oneplus-hotdogb.dts` | Our unified, self-contained **Linux 7.0.0 HD1901 DTS** |
+| `40-mainline-linux/hotdogb-7.0-port/build-kernel-7.0.sh` | Reproducible WSL2 patch + config + kernel/DTB/modules build script |
+| `40-mainline-linux/hotdogb-7.0-port/build-test-bootimg.sh` | Packs Alpine `3.21` aarch64 diagnostic initramfs + header-v2 `boot.img` (+ 96 MiB AVB image) |
+| `40-mainline-linux/out/` | Ready-to-boot output artifacts (`Image-7.0-hotdogb`, `sm8150-oneplus-hotdogb.dtb`, `boot-hotdogb-7.0-test-raw.img`, `boot-hotdogb-7.0-test-avb.img`) |
+| `40-mainline-linux/backups/HD1901/` | Live device partition backups (`boot_b.img`, `vbmeta_b.img`, partition table, vendor firmware blobs) |
+
+Inside **WSL2 (`Ubuntu-22.04`)**:
+* `~/hotdogb-mainline/linux-7.0` — `https://gitlab.nura.eco/soc/qualcomm-sm8150/linux.git` (`v7.0.0-sm8150`, branch `hotdogb-vps-7.0`)
+* `~/hotdogb-mainline/build-7.0` — Out-of-tree kernel build directory
+* `~/hotdogb-mainline/tools` — AOSP `mkbootimg`, `unpack_bootimg`, and `avbtool 1.3.0`
+
+---
+
+## 3. Minimal Kernel Patchset on Linux 7.0.0 (`hotdogb-vps-7.0`)
+
+1. **Direct OnePlus ABL Boot (`arch/arm64/kernel/head.S`):**
+   * Raw ARM64 entry layout (`#ifndef CONFIG_EFI`: `b primary_entry; .long 0; .quad 0x00080000`) matching the stock/LineageOS 64-byte header (`ARMd`, `text_offset=0x80000`, `flags=0x0a`).
+   * Disables the inherited APSS watchdog (`0x17c10000 + 0x08 -> WDT0_EN = 0`) inside `primary_entry` so ABL doesn't trigger a Qualcomm `900e` reset during early boot.
+2. **SM8150 UFS Stability (`drivers/ufs/core/ufshcd.c`):**
+   * Restores legacy hardirq UFS completion handling (`devm_request_irq`) to avoid sustained-write completion timeouts on SM8150's pre-v4 UFS controller.
+3. **Synaptics S3706A Touch Safety (`drivers/input/rmi4/rmi_driver.c`):**
+   * Applies `rmi4-irq-error-backoff.patch` to prevent DMA32 IRQ retry storms.
+4. **HD1901 Device Tree (`arch/arm64/boot/dts/qcom/sm8150-oneplus-hotdogb.dts`):**
+   * ABL matching properties verified from LineageOS DTB #8 / DTBO #2:
+     `qcom,msm-id = <339 0x20000>`, `qcom,board-id = <8 0>`, `oplus,dtsi_no = <18865>`, `oplus,pcb_range = <0 55>`.
+   * Exact HD1901 DTBO #2 `reserved-memory` & PIL carveouts (`adsp_mem`, `mpss_mem`, `venus_mem`, `slpi_mem`, `ipa_*`, `gpu_mem`, `spss_mem`, `cdsp_mem`, `xbl_aop_gap`, `removed_region`, `framebuffer@9c000000`, `cdsp_sec_mem`, `ramoops@a9800000`, `parameter_region`, `mtp_region`, `rmtfs_mem`).
+   * **Display:** `1080×2400` `simple-framebuffer` (`a8r8g8b8` @ `0x9c000000`, `simpledrm` + `fbcon` `TER16x32`).
+   * **Touch:** Synaptics `syna,rmi4-i2c` @ `i2c17` (`0x20`), `reset-gpios = GPIO80`, `irq = GPIO122`, `vio = GPIO119`, `vdd = vreg_l17a_3p0`.
+   * **Storage:** `ufs_mem_hc` with `iommus = <&apps_smmu 0x300 0>` (`/delete-property/ qcom,ice`).
+   * **USB-C / Ethernet:** `pm8150b_typec` + `pm8150b_vbus` + `fsa4480@42` (`i2c4`) + `usb_1_qmpphy` SuperSpeed + `usb_1_dwc3` (`dr_mode = "otg"`, `usb-role-switch`, `usb-psy-name = "pm8150b-charger"`).
+   * **Battery / Charger:** Dedicated `ti,bq27411` fuel gauge (`i2c8` @ `0x55`) + `pm8150b_charger` (SMB5, conservative 1.5 A / 4.35 V limits; `pm8150b_fg` disabled to avoid duplicate battery telemetry).
+   * **Wi-Fi:** WCN3990 (`&wifi` + `&remoteproc_mpss` using `qcom/sm8150/oneplus/hotdogb/modem.mdt`; `ath10k_snoc` built as a module to prevent early-boot modem race).
+   * **Keys & Reboot:** Power key (`pon_pwrkey`), Volume Up/Down (`pm8150_gpios` 6 & 7), `pon` reboot modes (`bootloader = 0x2`, `recovery = 0x1`).
+5. **Kernel Config Highlights:**
+   * Based on `pmaports` `config-postmarketos-qcom-sm8150.aarch64` with `CONFIG_EFI` / `CONFIG_EFI_ZBOOT` disabled, `CONFIG_CHARGER_IDTP9418` disabled (unrelated Xiaomi stylus driver), and full VPS + display/touch support built in (`SIMPLEDRM`, `RMI4`, `BQ27XXX`, `CHARGER_QCOM_SMB2`, `TYPEC_QCOM_PMIC`, `FSA4480`, `USB_CONFIGFS_NCM/ACM`, `USB_RTL8152`, `CGROUPS`, `NAMESPACES`, `OVERLAY_FS`, `BRIDGE`, `VETH`, `NF_TABLES`, `WIREGUARD`, `PSTORE_RAM`).
+
+---
+
+## 4. How to Rebuild (WSL2)
+
+```bash
+# 1. Build Linux 7.0.0 kernel + DTB + modules
+./scripts/build-kernel-7.0.sh
+
+# 2. Pack 96 MiB AVB-verified production boot.img
+./scripts/build-vps-bootimg.sh
+
+# 3. Build persistent Alpine 3.21 ARM64 sparse ext4 rootfs
+sudo ./scripts/build-vps-rootfs.sh
+```
+
+---
+
+## 5. Non-Destructive First Boot Test (`fastboot boot`)
+
+### Windows 11 USB ADB Note (LineageOS `05C6:90DB` / `22D9:2765`)
+LineageOS 23.2 advertises Microsoft OS Descriptor `MSFT100` (`os_desc/use=1`) without `DeviceInterfaceGUIDs`, so Windows 11 auto-binds generic `winusb.inf` and `adb.exe` ignores the interface. To fix permanently on Windows 11, run `scripts/fix-win11-adb-guid.ps1` once in an **Administrator PowerShell** window (sets `DeviceInterfaceGUIDs = {F72FE0D4-CBCB-407D-8814-9ED673D0DD6B}` and restarts the USB interface).
+
+`fastboot boot` loads the image **into RAM only**—it does **not** touch `boot_b`, `super`, or `userdata`. Holding Power for 10 seconds (or running `reboot`) returns straight to LineageOS.
+
+```powershell
+# Verify device in bootloader mode
+.\00-platform-tools\fastboot.exe devices
+
+# Non-destructive RAM boot of Linux 7.0.0 test image
+.\00-platform-tools\fastboot.exe boot .\40-mainline-linux\out\boot-hotdogb-7.0-test-raw.img
+```
+
+### What to Expect on First Boot
+1. **Phone screen (1080×2400):** Kernel boot log (`fbcon` `TER16x32`) followed by Alpine diagnostic summary: Linux `7.0.0-hotdogb-vps`, 8 CPUs, 8 GB RAM, `/dev/sda*` UFS partitions, `bq27411` + `pm8150b-charger` telemetry, `evdev` input devices (S3706A touch + keys), and a 10-second live status ticker.
+2. **USB Gadget on Host PC:**
+   * **USB Ethernet (`NCM`):** Phone IP `172.16.42.1/24` (hands `172.16.42.2` via DHCP); temporary root diagnostic shell on `telnet 172.16.42.1 23` (replaced by SSH keys in the persistent rootfs).
+   * **USB Serial (`ACM`):** Root shell on `ttyGS0` (shows up as a Windows COM port).
+
+---
+
+## 6. Daily VPS Operations & Rollback Quick-Reference
+
+### Connect Over USB (Always Works, Zero Config)
+```powershell
+ssh root@172.16.42.1
+```
+
+### Connect to Your Home Wi-Fi (One Command)
+```sh
+hotdogb-wifi-setup "<YOUR_SSID>" "<YOUR_PASSWORD>"
+ip -4 addr show wlan0
+```
+
+### Dynamic 1080×2400 OLED Dashboard Controls (`hotdogb-dash`)
+```sh
+hotdogb-dash page 1         # Switch view live (0:Overview 1:Docker 2:Net 3:Power)
+hotdogb-dash sleep          # Turn all AMOLED pixels off immediately (pure black)
+hotdogb-dash wake 0         # Wake screen (or tap anywhere / press Power or Volume)
+hotdogb-dash timeout 120    # Set auto OLED sleep timeout in seconds (0 = always on)
+hotdogb-dash title "My VPS" # Live title update (reloads /etc/hotdogb-dash.conf)
+hotdogb-dash custom /path/to/my-dash.sh  # Plug in any custom dashboard script live!
+```
+
+### Docker, Firewall, Tailscale & Safe Reboot
+```sh
+docker ps                   # Native Docker 27.3.1 + Docker Compose (overlay2, cgroupv2)
+nft list ruleset            # Active inet vps_filter + Docker NAT chains
+rc-service tailscale start && tailscale up
+hotdogb-reboot              # Clean normal reboot back into Linux 7.0 VPS
+hotdogb-reboot bootloader   # Software reboot straight to Fastboot (zero physical buttons!)
+```
+
+### 1-Minute Rollback to Original LineageOS 23.2 (Slot B)
+Original backups live in `40-mainline-linux/backups/HD1901/` (Slot A was never modified):
+```powershell
+fastboot flash boot_b   .\40-mainline-linux\backups\HD1901\boot_b.img
+fastboot flash dtbo_b   .\40-mainline-linux\backups\HD1901\dtbo_b.img
+fastboot flash vbmeta_b .\40-mainline-linux\backups\HD1901\vbmeta_b.img
+fastboot reboot
+```
