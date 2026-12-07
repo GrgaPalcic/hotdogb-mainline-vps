@@ -3,13 +3,12 @@
 # Triggered automatically by udev on DRM_HOTPLUG (or manually via `hotdogb-dp-session.sh start|stop|sync`).
 #
 # Architecture:
-#   - Standalone (DP disconnected): ZERO desktop / Xorg / Wayland / seatd overhead (~0.63 W idle VPS).
-#   - Docked (DP connected): Launches the configured desktop on VT7 inside a dedicated cgroup v2
-#     (`/sys/fs/cgroup/hotdogb-dp-session`) driving the external monitor at native resolution while
-#     blanking the phone OLED (DP_OLED_MODE=blank|dash). Default: XFCE4 on Xorg (`DP_SESSION=xfce`).
-#   - Unplugged: Gracefully stops then atomically `cgroup.kill`s every desktop child (`Xorg`,
-#     `xfce4-session`, `xfwm4`, `xfdesktop`, `tumblerd`, `dbus-daemon`, apps) so 100% of desktop RAM
-#     is freed immediately, then hands VT1 back to `hotdogb-stats-screen`.
+#   - Standalone (DP disconnected): ZERO desktop / Wayland / Xorg / seatd overhead (~0.63 W idle VPS).
+#   - Docked (DP connected): Launches GPU-accelerated XFCE 4.20 Wayland (labwc + Adreno 640 FD640 GLES2)
+#     on VT7 inside a dedicated cgroup v2 (`/sys/fs/cgroup/hotdogb-dp-session`), sets DPU `perf_mode=1`
+#     (460 MHz MDP clock for zero-underrun 2560x1440@60Hz), and blanks the phone OLED (DP_OLED_MODE=blank).
+#   - Unplugged: Gracefully stops then atomically `cgroup.kill`s every desktop child so 100% of desktop RAM
+#     is freed immediately, restores DPU `perf_mode=0`, and hands VT1 back to `hotdogb-stats-screen`.
 
 set -u
 
@@ -62,7 +61,7 @@ if [ -r "$CONF_FILE" ]; then
         case "$k" in ''|'#'*) continue ;; esac
         v="${v#\"}"; v="${v%\"}"; v="${v#\'}"; v="${v%\'}"
         case "$k" in
-            DP_SESSION)     case "$v" in xfce|labwc|sway|terminal|none) DP_SESSION="$v" ;; esac ;;
+            DP_SESSION)     case "$v" in xfce|xfce-x11|labwc|sway|terminal|none) DP_SESSION="$v" ;; esac ;;
             DP_OLED_MODE)   case "$v" in blank|dash) DP_OLED_MODE="$v" ;; esac ;;
             TERM_AUTOLOGIN) case "$v" in 0|1) TERM_AUTOLOGIN="$v" ;; esac ;;
         esac
@@ -89,6 +88,13 @@ find_kms_card() {
     echo "/dev/dri/card1"
 }
 
+find_render_node() {
+    for r in /dev/dri/renderD*; do
+        [ -c "$r" ] && { echo "$r"; return 0; }
+    done
+    echo "/dev/dri/renderD128"
+}
+
 dpu_set_perf_mode() {
     # SM8150 DPU widebus clock calc drops MDP clk to 150 MHz when DSI-1 is off, causing
     # 2560x1440@60Hz FIFO underruns (solid blue screen). perf_mode=1 locks max MDP clk (460 MHz)
@@ -100,6 +106,24 @@ dpu_set_perf_mode() {
     for pm in /sys/kernel/debug/dri/*/debug/core_perf/perf_mode; do
         [ -w "$pm" ] && echo "$mode" > "$pm" 2>/dev/null || true
     done
+}
+
+ensure_xfce_labwc_config() {
+    cfg_dir="/root/.config/xfce4/labwc"
+    mkdir -p "$cfg_dir"
+    if [ ! -f "$cfg_dir/rc.xml" ] && [ -r /usr/share/xfce4/labwc/labwc-rc.xml ]; then
+        cp -p /usr/share/xfce4/labwc/labwc-rc.xml "$cfg_dir/rc.xml"
+    fi
+    if [ ! -f "$cfg_dir/environment" ] && [ -r /usr/share/xfce4/labwc/labwc-environment ]; then
+        cp -p /usr/share/xfce4/labwc/labwc-environment "$cfg_dir/environment"
+    fi
+    if [ -f "$cfg_dir/environment" ]; then
+        sed -i 's/XKB_DEFAULT_LAYOUT=en$/XKB_DEFAULT_LAYOUT=us/' "$cfg_dir/environment" 2>/dev/null || true
+    fi
+    if [ -f "$cfg_dir/rc.xml" ] && ! grep -q "Synaptics S3706A" "$cfg_dir/rc.xml"; then
+        sed -i 's|</labwc_config>|  <libinput>\n    <device category="Synaptics S3706A">\n      <sendEventsMode>no</sendEventsMode>\n    </device>\n  </libinput>\n</labwc_config>|' "$cfg_dir/rc.xml" 2>/dev/null || true
+    fi
+    touch "$cfg_dir/lock"
 }
 
 cgroup_has_procs() {
@@ -128,7 +152,7 @@ stop_session() {
         fi
         log "Stopping docked desktop session (pid=${pid:-none}, pgid=${pgrp:-none})..."
 
-        # Graceful SIGTERM first so XFCE/apps flush state cleanly
+        # Graceful SIGTERM to compositor first so it releases DRM master & VT7 via seatd cleanly
         if [ -r "$CGROUP_DIR/cgroup.procs" ]; then
             while read -r cpid; do
                 [ -n "$cpid" ] && [ "$cpid" != "$$" ] && kill -TERM "$cpid" 2>/dev/null || true
@@ -145,7 +169,7 @@ stop_session() {
             i=$((i + 1))
         done
 
-        # Atomic cgroup v2 kill guarantees 0 leftover daemons (tumblerd, xfconfd, dbus, at-spi, Xorg)
+        # Atomic cgroup v2 kill guarantees 0 leftover daemons (tumblerd, xfconfd, dbus, at-spi, labwc, Xorg)
         if [ -w "$CGROUP_DIR/cgroup.kill" ]; then
             echo 1 > "$CGROUP_DIR/cgroup.kill" 2>/dev/null || true
         elif [ -r "$CGROUP_DIR/cgroup.procs" ]; then
@@ -176,7 +200,17 @@ stop_session() {
     # Restore low-power dynamic DPU clocks, OLED backlight, and VT1 fbcon split dashboard/terminal
     dpu_set_perf_mode 0
     oled_restore_after_undock
-    chvt 1 2>/dev/null || true
+    # Ensure VT7 is in VT_AUTO + KD_TEXT before switching back to VT1 (prevents chvt 1 hang if compositor was SIGKILLed)
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import fcntl,os,struct
+try:
+ fd=os.open("/dev/tty7",os.O_RDWR)
+ fcntl.ioctl(fd,0x5602,struct.pack("BBhhh",0,0,0,0,0))
+ fcntl.ioctl(fd,0x4B3A,0)
+ os.close(fd)
+except Exception: pass' 2>/dev/null || true
+    fi
+    timeout 2 chvt 1 2>/dev/null || true
     if ! rc-service hotdogb-stats-screen status >/dev/null 2>&1; then
         rc-service hotdogb-stats-screen start >/dev/null 2>&1 || true
     fi
@@ -188,13 +222,14 @@ start_session() {
     is_running && return 0
 
     KMS_CARD=$(find_kms_card)
+    RENDER_NODE=$(find_render_node)
     export XDG_RUNTIME_DIR="/run/user/0"
     mkdir -p "$XDG_RUNTIME_DIR"
     chmod 700 "$XDG_RUNTIME_DIR"
     mkdir -p "$CGROUP_DIR" 2>/dev/null || true
 
-    # XFCE4 on Xorg (default: native 2560x1440@60Hz / 1080p@60Hz, zero Wayland/pixman quirks)
-    if [ "$DP_SESSION" = "xfce" ] && command -v Xorg >/dev/null 2>&1 && command -v startxfce4 >/dev/null 2>&1; then
+    # Optional Xorg XFCE4 fallback (`hotdogb-dash dp-session xfce-x11`)
+    if [ "$DP_SESSION" = "xfce-x11" ] && command -v Xorg >/dev/null 2>&1 && command -v startxfce4 >/dev/null 2>&1; then
         log "Launching on-demand DP/HDMI XFCE4 session (Xorg) on $KMS_CARD (OLED=$DP_OLED_MODE)..."
         rc-service hotdogb-stats-screen stop >/dev/null 2>&1 || true
         dpu_set_perf_mode 1
@@ -219,17 +254,18 @@ start_session() {
         chvt 7 2>/dev/null || true
 
         if is_running; then
-            log "Docked XFCE4 session running (pid=$(cat "$PID_FILE" 2>/dev/null || echo ?))"
+            log "Docked XFCE4 (Xorg) session running (pid=$(cat "$PID_FILE" 2>/dev/null || echo ?))"
             return 0
         else
-            log "ERROR: Docked XFCE4 session exited immediately (see $LOG_FILE); restoring VT1"
+            log "ERROR: Docked XFCE4 (Xorg) session exited immediately (see $LOG_FILE); restoring VT1"
             stop_session
             return 1
         fi
     fi
 
-    # Wayland sessions (labwc / sway / cage+foot terminal)
+    # Wayland sessions (default: GPU-accelerated XFCE 4.20 Wayland on Adreno 640 FD640!)
     export WLR_DRM_DEVICES="$KMS_CARD"
+    export WLR_RENDER_DRM_DEVICE="$RENDER_NODE"
     export WLR_LIBINPUT_NO_DEVICES=1
     export LIBSEAT_BACKEND="seatd"
 
@@ -244,8 +280,19 @@ start_session() {
     fi
 
     CMD=""
-    WLR_RENDERER_ENV="export WLR_RENDERER=pixman"
+    # Adreno 640 hardware GLES2 (Freedreno FD640): sysmem,noubwc avoids cross-DRM GMEM CCU tile faults (0 faults!)
+    WLR_RENDERER_ENV="export WLR_RENDERER=gles2; export WLR_RENDER_DRM_DEVICE='$RENDER_NODE'; export FD_MESA_DEBUG=sysmem,noubwc"
     case "$DP_SESSION" in
+        xfce)
+            if command -v labwc >/dev/null 2>&1 && command -v xfce4-session >/dev/null 2>&1; then
+                ensure_xfce_labwc_config
+                if command -v dbus-run-session >/dev/null 2>&1; then
+                    CMD="dbus-run-session -- labwc --config-dir /root/.config/xfce4/labwc --config /root/.config/xfce4/labwc/rc.xml --session /usr/local/bin/hotdogb-xfce-wayland.sh"
+                else
+                    CMD="labwc --config-dir /root/.config/xfce4/labwc --config /root/.config/xfce4/labwc/rc.xml --session /usr/local/bin/hotdogb-xfce-wayland.sh"
+                fi
+            fi
+            ;;
         sway)
             command -v sway >/dev/null 2>&1 && CMD="sway"
             ;;
@@ -274,22 +321,22 @@ start_session() {
         fi
     fi
 
-    log "Launching on-demand DP/HDMI Wayland session ($DP_SESSION) on $KMS_CARD (OLED=$DP_OLED_MODE)..."
+    log "Launching on-demand DP/HDMI GPU-accelerated Wayland session ($DP_SESSION) on $KMS_CARD+$RENDER_NODE (OLED=$DP_OLED_MODE)..."
     rc-service hotdogb-stats-screen stop >/dev/null 2>&1 || true
     dpu_set_perf_mode 1
     oled_apply_dock_mode
 
     rm -f "$PID_FILE"
-    setsid openvt -c 7 -s -w -- sh -c "
+    setsid openvt -c 7 -s -- sh -c "
         [ -w '$CGROUP_DIR/cgroup.procs' ] && echo \$\$ > '$CGROUP_DIR/cgroup.procs' 2>/dev/null || true
         echo \$\$ > '$PID_FILE'
         export XDG_RUNTIME_DIR='$XDG_RUNTIME_DIR'
         export WLR_DRM_DEVICES='$KMS_CARD'
         export WLR_LIBINPUT_NO_DEVICES=1
         export LIBSEAT_BACKEND=seatd
-        export XDG_CURRENT_DESKTOP=wlroots
+        export XDG_CURRENT_DESKTOP=XFCE
         export DP_OLED_MODE='$DP_OLED_MODE'
-        ${WLR_RENDERER_ENV:-:}
+        $WLR_RENDERER_ENV
         export HOME=/root
         exec $CMD >> '$LOG_FILE' 2>&1
     " </dev/null >/dev/null 2>&1 &
@@ -300,7 +347,7 @@ start_session() {
         i=$((i + 1))
     done
     if is_running; then
-        log "Docked Wayland session running (pid=$(cat "$PID_FILE" 2>/dev/null || echo ?))"
+        log "Docked GPU-accelerated Wayland session running (pid=$(cat "$PID_FILE" 2>/dev/null || echo ?))"
     else
         log "ERROR: Docked Wayland session exited immediately (see $LOG_FILE); restoring VT1"
         stop_session

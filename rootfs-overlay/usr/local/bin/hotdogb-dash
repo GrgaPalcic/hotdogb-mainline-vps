@@ -124,11 +124,11 @@ case "${1:-help}" in
   dp-session)
     val="${2:-xfce}"
     case "$val" in
-      xfce|labwc|sway|terminal|none)
+      xfce|xfce-x11|labwc|sway|terminal|none)
         set_conf DP_SESSION "$val" 1
         echo "Updated DP_SESSION=\"$val\" (on-demand desktop session when DP/HDMI monitor connects)"
         ;;
-      *) echo "Invalid dp-session '$val'. Use: xfce | labwc | sway | terminal | none" >&2; exit 2 ;;
+      *) echo "Invalid dp-session '$val'. Use: xfce | xfce-x11 | labwc | sway | terminal | none" >&2; exit 2 ;;
     esac
     ;;
   dp-oled)
@@ -228,6 +228,6 @@ case "${1:-help}" in
     cat "$CONF"
     ;;
   *)
-    echo "Usage: hotdogb-dash {mode split|dash|term | autologin 0|1 | dp-session xfce|labwc|sway|terminal|none | dp-oled blank|dash | attach | displays | page 0..3 | sleep | wake | brightness <0..1023> | timeout <sec|0> | dp-awake 1|0 | refresh <1..300> | title <text> | custom <abs-path|''> | status}"
+    echo "Usage: hotdogb-dash {mode split|dash|term | autologin 0|1 | dp-session xfce|xfce-x11|labwc|sway|terminal|none | dp-oled blank|dash | attach | displays | page 0..3 | sleep | wake | brightness <0..1023> | timeout <sec|0> | dp-awake 1|0 | refresh <1..300> | title <text> | custom <abs-path|''> | status}"
     ;;
 esac

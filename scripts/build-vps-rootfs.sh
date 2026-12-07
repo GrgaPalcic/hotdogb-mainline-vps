@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-# Build standalone persistent Alpine 3.21 + edge/community ARM64 VPS rootfs
+# Build standalone persistent Alpine 3.22 + edge/community ARM64 VPS rootfs
 # for OnePlus 7T (HD1901 / hotdogb) -> sparse ext4 image ready for `fastboot flash userdata`
 # (auto-expanded on first boot to fill all 97.25 GiB of /dev/sda22!).
 
@@ -207,7 +207,7 @@ echo "=== [3/7] Installing production VPS + Qualcomm SM8150 packages via apk.sta
     docker docker-cli docker-cli-compose docker-openrc \
     qbootctl qbootctl-openrc \
     bluez bluez-openrc bluez-btmgmt \
-    seatd cage labwc waybar fuzzel swaybg wlr-randr dbus dbus-x11 foot font-dejavu mesa-dri-gallium \
+    seatd cage labwc waybar fuzzel swaybg wlr-randr dbus dbus-x11 foot font-dejavu mesa-dri-gallium mesa-egl mesa-gles mesa-gbm mesa-vulkan-freedreno xwayland \
     xorg-server xf86-input-libinput xinit xrandr xset xsetroot xfce4 xfce4-terminal adwaita-icon-theme adwaita-xfce-icon-theme greybird-themes \
     linux-firmware-ath10k \
     rmtfs@edge tqftpserv@edge
@@ -293,7 +293,7 @@ chown 101:101 "$ROOTFS/var/lib/misc" 2>/dev/null || true
 
 # Copy charge-guard, thermal-cap, BT init, DP Wayland session, split console, stats screen, touch/kbd wake, dash CLI, and board BDF packer
 mkdir -p "$ROOTFS/usr/local/bin"
-for f in hotdogb-charge-guard.sh hotdogb-thermal-cap.sh hotdogb-bt-init.sh hotdogb-dp-session.sh hotdogb-xfce-xinit.sh hotdogb-console.sh hotdogb-stats-screen.sh hotdogb-touch-ctrl.py hotdogb-dash hotdogb-prepare-board.py; do
+for f in hotdogb-charge-guard.sh hotdogb-thermal-cap.sh hotdogb-bt-init.sh hotdogb-dp-session.sh hotdogb-xfce-wayland.sh hotdogb-xfce-xinit.sh hotdogb-console.sh hotdogb-stats-screen.sh hotdogb-touch-ctrl.py hotdogb-dash hotdogb-prepare-board.py; do
     sed 's/\r$//' "$PORT_DIR/rootfs-overlay/usr/local/bin/$f" > "$ROOTFS/usr/local/bin/$f"
     chmod 755 "$ROOTFS/usr/local/bin/$f"
 done
