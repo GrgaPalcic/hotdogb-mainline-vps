@@ -104,7 +104,7 @@ with tempfile.TemporaryDirectory() as td:
         print(f"Verified APKINDEX.tar.gz RSA signature with {key_name}")
 PYVFY
     APK_META=$(tar -xzOf "$WORK/APKINDEX.tar.gz" APKINDEX 2>/dev/null | awk '
-        /^$/ { if (p == "apk-tools-static") { print v, c; exit } p=""; v=""; c="" }
+        /^$/ { if (!found && p == "apk-tools-static") { print v, c; found=1 } p=""; v=""; c="" }
         /^P:/ { p=substr($0,3) }
         /^V:/ { v=substr($0,3) }
         /^C:/ { c=substr($0,3) }

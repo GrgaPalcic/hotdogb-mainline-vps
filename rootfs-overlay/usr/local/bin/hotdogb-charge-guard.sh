@@ -63,9 +63,25 @@ apply_charging() {
     target_ua="$PAUSE_CURRENT_UA"
     [ "$want" = "1" ] && target_ua="$CHARGE_CURRENT_UA"
 
-    # Reconcile against live SMB5 hardware limit every poll (handles USB unplug/replug resets!)
+    # Reconcile against live SMB5 hardware every poll (handles USB unplug/replug resets!)
+    # qcom_smbx.c exposes writable `status` (USBIN_SUSPEND) and `current_max` (not input_current_limit).
     hw_drift=0
-    if [ -r "$CHARGER/input_current_limit" ]; then
+    if [ -r "$CHARGER/status" ]; then
+        read -r cur_st < "$CHARGER/status" 2>/dev/null || cur_st=""
+        if [ "$want" = "0" ] && [ "$cur_st" = "Charging" ]; then
+            hw_drift=1
+        elif [ "$want" = "1" ] && [ "$cur_st" != "Charging" ]; then
+            read -r cur_on < "$CHARGER/online" 2>/dev/null || cur_on="0"
+            [ "$cur_on" = "1" ] && hw_drift=1
+        fi
+    fi
+    if [ "$hw_drift" -eq 0 ] && [ "$want" = "1" ] && [ -r "$CHARGER/current_max" ]; then
+        read -r cur_cm < "$CHARGER/current_max" 2>/dev/null || cur_cm=""
+        if is_int "$cur_cm" && [ "$cur_cm" != "$target_ua" ]; then
+            hw_drift=1
+        fi
+    fi
+    if [ "$hw_drift" -eq 0 ] && [ -r "$CHARGER/input_current_limit" ]; then
         read -r cur_icl < "$CHARGER/input_current_limit" 2>/dev/null || cur_icl=""
         if is_int "$cur_icl" && [ "$cur_icl" != "$target_ua" ]; then
             hw_drift=1

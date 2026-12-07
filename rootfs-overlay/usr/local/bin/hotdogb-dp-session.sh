@@ -4,9 +4,9 @@
 #
 # Architecture:
 #   - Standalone (DP disconnected): ZERO Wayland compositor / seatd overhead (~0.63 W idle VPS).
-#   - Docked (DP connected): Launches seatd + lightweight GPU-accelerated Wayland session on VT7
-#     driving the external monitor at full native landscape resolution (1080p/1440p @ 60 Hz via
-#     Adreno 640), while optionally disabling/blanking the phone OLED (DP_OLED_MODE=blank|dash).
+#   - Docked (DP connected): Launches seatd + lightweight Wayland session on VT7 (pixman for
+#     cage+foot terminal, optional sway/labwc for full DE) driving the external monitor at native
+#     resolution while blanking the phone OLED backlight (DP_OLED_MODE=blank|dash).
 #   - Unplugged: Tears down Wayland + seatd cleanly and hands VT1 back to hotdogb-stats-screen.
 
 set -u
@@ -215,7 +215,9 @@ case "${1:-sync}" in
         if dp_is_connected; then
             start_session
         else
-            is_running && stop_session
+            if is_running || [ -f "$PID_FILE" ] || [ -f "$SEATD_PID_FILE" ] || [ -f "$OLED_BL_SAVE" ]; then
+                stop_session
+            fi
         fi
         ;;
     status)
