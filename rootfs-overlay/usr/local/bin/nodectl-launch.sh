@@ -53,5 +53,7 @@ fi
 
 # Keep default portrait->landscape +90 deg auto-rotation unless overridden
 export NODECTL_ROTATION="${NODECTL_ROTATION:-auto}"
+# Automatic OLED inactivity sleep in seconds (0 disables)
+export NODECTL_IDLE_SLEEP_SEC="${NODECTL_IDLE_SLEEP_SEC:-60}"
 
 exec /usr/local/bin/nodectl "$@"
