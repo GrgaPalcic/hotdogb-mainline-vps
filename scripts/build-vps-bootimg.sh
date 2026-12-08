@@ -83,7 +83,11 @@ mount -t devtmpfs devtmpfs /dev
 mkdir -p /dev/pts /run /tmp /newroot /sys/kernel/config
 mount -t devpts devpts /dev/pts
 
-# Bring up composite USB NCM (172.16.42.1) + ACM (ttyGS0) FIRST so we ALWAYS have live USB access
+# Bring up composite USB NCM (172.16.42.1) + ACM (ttyGS0) ONLY in rescue fallback.
+# Do NOT bind peripheral UDC or write /dev/ttyGS0 on normal boot: if a USB-C DisplayPort
+# monitor or hub is connected at boot, dwc3 negotiates Host/Alt-Mode around t=1.5s and
+# binding gadget UDC during initramfs can stall boot before switch_root. Normal boot
+# starts hotdogb-usb-gadget.service under systemd after rootfs mounts (and skips UDC in host mode).
 start_usb() {
     mount -t configfs none /sys/kernel/config 2>/dev/null || true
     G=/sys/kernel/config/usb_gadget/g1
@@ -101,6 +105,9 @@ start_usb() {
         ln -sf "$G/functions/ncm.usb0" "$G/configs/c.1/"
         ln -sf "$G/functions/acm.GS0" "$G/configs/c.1/"
     fi
+    if grep -q '\[host\]' /sys/class/typec/port0/data_role 2>/dev/null; then
+        return 0
+    fi
     UDC=""
     for j in 1 2 3 4; do
         UDC=$(ls /sys/class/udc 2>/dev/null | head -n 1 || true)
@@ -116,11 +123,9 @@ start_usb() {
         ip link set usb0 up 2>/dev/null || true
     fi
 }
-start_usb
 
 log_msg() {
     echo "$1" > /dev/tty0 2>/dev/null || true
-    [ -c /dev/ttyGS0 ] && echo "$1" > /dev/ttyGS0 2>/dev/null || true
 }
 
 log_msg "[hotdogb-initramfs] Waiting for persistent VPS rootfs (PARTNAME=userdata)..."

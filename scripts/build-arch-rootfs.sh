@@ -289,13 +289,18 @@ dhcp-option=6
 port=0
 EOF
 
-# Prevent early modem/Wi-Fi race before rmtfs + tqftpserv start
+# Prevent early ADSP/modem/Wi-Fi race: enforce qrtr_smd + qcom_pd_mapper before qcom_q6v5_pas via softdep
 mkdir -p "$ROOTFS/etc/modprobe.d" "$ROOTFS/etc/modules-load.d"
 cat > "$ROOTFS/etc/modprobe.d/hotdogb.conf" <<'EOF'
+softdep qcom_q6v5_pas pre: qrtr qrtr_smd qcom_pd_mapper
 blacklist qcom_q6v5_mss
 blacklist ath10k_snoc
 EOF
 cat > "$ROOTFS/etc/modules-load.d/hotdogb.conf" <<'EOF'
+qrtr
+qrtr_smd
+qcom_pd_mapper
+qcom_q6v5_pas
 dispcc-sm8250
 qcom_refgen_regulator
 panel-samsung-sofef03f
@@ -312,6 +317,13 @@ fastrpc
 venus_core
 venus_dec
 venus_enc
+apr
+q6afe
+q6asm
+snd-soc-tfa9872
+snd-soc-hdmi-codec
+snd-soc-sm8250
+snd-usb-audio
 EOF
 
 # 2 GiB ZRAM swap via systemd zram-generator
@@ -389,6 +401,11 @@ if [ ! -d "$G" ]; then
     ln -sf "$G/functions/ncm.usb0" "$G/configs/c.1/"
     ln -sf "$G/functions/acm.GS0" "$G/configs/c.1/"
 fi
+# Skip binding peripheral UDC if USB-C is in Host mode (e.g. DisplayPort monitor / USB hub attached at boot)
+if grep -q '\[host\]' /sys/class/typec/port0/data_role 2>/dev/null; then
+    ip link set lo up 2>/dev/null || true
+    exit 0
+fi
 UDC=""
 for i in 1 2 3 4 5; do
     UDC=$(ls /sys/class/udc 2>/dev/null | head -n 1 || true)
@@ -407,29 +424,36 @@ fi
 EOF
 chmod 755 "$ROOTFS/usr/local/bin/hotdogb-usb-gadget.sh"
 
-# Helper: hotdogb-wifi-bringup.sh (ordered rmtfs + tqftpserv -> MPSS -> ath10k_snoc)
+# Helper: hotdogb-wifi-bringup.sh (waits for rmtfs-booted modem -> ath10k_snoc)
 cat > "$ROOTFS/usr/local/bin/hotdogb-wifi-bringup.sh" <<'EOF'
 #!/bin/sh
 set -u
-modprobe qrtr 2>/dev/null || true
-modprobe qrtr_smd 2>/dev/null || true
+for i in $(seq 1 40); do
+    grep -qx running /sys/class/remoteproc/remoteproc0/state 2>/dev/null && break
+    sleep 0.25
+done
 sleep 1
-modprobe qcom_q6v5_mss 2>/dev/null || true
-sleep 3
 modprobe ath10k_snoc 2>/dev/null || true
 sleep 2
 exit 0
 EOF
 chmod 755 "$ROOTFS/usr/local/bin/hotdogb-wifi-bringup.sh"
 
-# Helper: hotdogb-watchdog.sh (keeps APSS /dev/watchdog fed cleanly)
+# Helper: hotdogb-watchdog.sh (keeps APSS /dev/watchdog fed and cleanly magic-closes with 'V' on shutdown)
 cat > "$ROOTFS/usr/local/bin/hotdogb-watchdog.sh" <<'EOF'
 #!/bin/sh
 [ -c /dev/watchdog ] || exit 0
 exec 3>/dev/watchdog
+cleanup() {
+    printf 'V' >&3 2>/dev/null || true
+    exec 3>&- 2>/dev/null || true
+    exit 0
+}
+trap cleanup TERM INT HUP
 while true; do
     printf '1' >&3 2>/dev/null || exit 1
-    sleep 10
+    sleep 10 &
+    wait $! || true
 done
 EOF
 chmod 755 "$ROOTFS/usr/local/bin/hotdogb-watchdog.sh"
@@ -587,6 +611,11 @@ pre_dock() {
     log "Preparing dock (DP_SESSION=$DP_SESSION, OLED=$DP_OLED_MODE)..."
     systemctl stop --no-block hotdogb-stats-screen.service 2>/dev/null || true
     dpu_set_perf_mode 1
+    # Power off fbdev/DP-1 (leave blanked!) after raising perf_mode=1 so KWin always does a fresh CRTC enable at 460 MHz (0 underruns)
+    if [ -w /sys/class/graphics/fb0/blank ]; then
+        echo 1 > /sys/class/graphics/fb0/blank 2>/dev/null || true
+        sleep 0.4
+    fi
     if [ "$DP_OLED_MODE" = "blank" ]; then
         bl=$(find_oled_bl || true)
         if [ -n "$bl" ]; then
@@ -716,10 +745,12 @@ EOF
 cat > "$UNIT_DIR/rmtfs.service" <<'EOF'
 [Unit]
 Description=Qualcomm Remote Filesystem Service (read-only NV)
-After=local-fs.target
+After=systemd-modules-load.service tqftpserv.service
+Wants=tqftpserv.service
 
 [Service]
 Type=simple
+ExecStartPre=/bin/sh -c 'for i in $(seq 1 30); do [ -e /dev/disk/by-partlabel/modemst1 ] && [ -e /sys/class/remoteproc/remoteproc0/state ] && grep -qx running /sys/class/remoteproc/remoteproc2/state 2>/dev/null && break; sleep 0.25; done; sleep 2'
 ExecStart=/usr/bin/rmtfs -r -P -s
 Restart=on-failure
 RestartSec=2
@@ -777,7 +808,6 @@ EOF
 cat > "$UNIT_DIR/hotdogb-watchdog.service" <<'EOF'
 [Unit]
 Description=OnePlus 7T APSS hardware watchdog heartbeat
-DefaultDependencies=no
 After=systemd-udevd.service
 
 [Service]
@@ -785,6 +815,7 @@ Type=simple
 ExecStart=/usr/local/bin/hotdogb-watchdog.sh
 Restart=always
 RestartSec=2
+TimeoutStopSec=3
 
 [Install]
 WantedBy=multi-user.target
@@ -902,6 +933,23 @@ KillMode=control-group
 TimeoutStopSec=6
 EOF
 
+cat > "$UNIT_DIR/hotdogb-dp-boot.service" <<'EOF'
+[Unit]
+Description=Sync external DisplayPort KDE Plasma session if connected at boot
+After=multi-user.target hotdogb-stats-screen.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/hotdogb-dp-session.sh sync
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+# Enable systemd user linger so PipeWire/WirePlumber bring up Built-in Stereo Speakers on boot
+mkdir -p "$ROOTFS/var/lib/systemd/linger"
+touch "$ROOTFS/var/lib/systemd/linger/$DEV_USER"
+
 # Enable all core VPS services & mask getty@tty1 so OLED dashboard owns tty1 cleanly
 chroot "$ROOTFS" /bin/bash -Eeuo pipefail -c '
 systemctl mask getty@tty1.service
@@ -924,6 +972,7 @@ systemctl enable \
     hotdogb-thermal-cap.service \
     hotdogb-touch-ctrl.service \
     hotdogb-stats-screen.service \
+    hotdogb-dp-boot.service \
     docker.service \
     nftables.service
 '
