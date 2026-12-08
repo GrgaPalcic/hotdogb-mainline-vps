@@ -58,7 +58,16 @@ CFG="$OUT_DIR/.config"
     --disable RAID6_PQ_BENCHMARK \
     --disable BTRFS_FS \
     --disable XFS_FS \
-    --disable SOUND \
+    --module SOUND \
+    --module SND \
+    --module SND_SOC \
+    --module SOUNDWIRE \
+    --module QCOM_APR \
+    --module SND_SOC_QDSP6 \
+    --module SND_SOC_SM8250 \
+    --module SND_SOC_TFA9872 \
+    --module SND_SOC_HDMI_CODEC \
+    --module SND_USB_AUDIO \
     --module MEDIA_SUPPORT \
     --enable MEDIA_SUPPORT_FILTER \
     --enable MEDIA_PLATFORM_SUPPORT \

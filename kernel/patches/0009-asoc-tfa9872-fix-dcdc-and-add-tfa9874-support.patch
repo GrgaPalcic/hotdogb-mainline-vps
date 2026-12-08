@@ -1,0 +1,121 @@
+diff --git a/sound/soc/codecs/tfa9872.c b/sound/soc/codecs/tfa9872.c
+index 26bed4305..c68206fd1 100644
+--- a/sound/soc/codecs/tfa9872.c
++++ b/sound/soc/codecs/tfa9872.c
+@@ -93,6 +93,10 @@ static int tfa987x_digital_mute(struct snd_soc_dai *codec_dai, int mute, int str
+ 	if (stream != SNDRV_PCM_STREAM_PLAYBACK)
+ 		return 0;
+ 
++	if (!mute)
++		snd_soc_component_update_bits(component, TFA987X_SYS_CTRL1,
++						 TFA987X_SYS_CTRL1_MANSCONF_MSK,
++						 TFA987X_SYS_CTRL1_MANSCONF_MSK);
+ 	snd_soc_component_update_bits(component, TFA987X_SYS_CTRL0,
+ 						 TFA987X_SYS_CTRL0_AMPE_MSK, val);
+ 
+@@ -127,7 +131,7 @@ static struct snd_soc_dai_driver tfa987x_dai = {
+ 	.name = "tfa987x-hifi",
+ 	.playback = {
+ 		.stream_name	= "HiFi Playback",
+-		.formats	= SNDRV_PCM_FMTBIT_S16_LE,
++		.formats	= SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S24_LE | SNDRV_PCM_FMTBIT_S32_LE,
+ 		.rates		= SNDRV_PCM_RATE_48000,
+ 		.rate_min	= 48000,
+ 		.rate_max	= 48000,
+@@ -145,7 +149,7 @@ static const struct regmap_config tfa987x_regmap_config = {
+ 
+ static bool tfa987x_setup_dcdc(struct device *dev, struct regmap *rmap, u16 rev)
+ {
+-	u32 mcc, dcvof, dcvos, dctrip, dctrip2 = 0;
++	u32 mcc = 0, dcvof = 0, dcvos = 0, dctrip = 0, dctrip2 = 0;
+ 	int i;
+ 	u32 *dest[] = { &mcc, &dcvof, &dcvos, &dctrip, &dctrip2 };
+ 	const char *props[] = { "max-coil-current",
+@@ -190,7 +194,7 @@ static bool tfa987x_setup_dcdc(struct device *dev, struct regmap *rmap, u16 rev)
+ 					FIELD_PREP(TFA9874_DCDC_CTRL6_DCVOF_MSK, dcvof));
+ 
+ 		if (dcvos)
+-			regmap_update_bits(rmap, TFA987X_DCDC_CTRL0,
++			regmap_update_bits(rmap, TFA987X_DCDC_CTRL6,
+ 					TFA9874_DCDC_CTRL6_DCVOS_MSK,
+ 					FIELD_PREP(TFA9874_DCDC_CTRL6_DCVOS_MSK, dcvos));
+ 		break;
+@@ -247,6 +251,40 @@ static int tfa987x_i2c_probe(struct i2c_client *i2c)
+ 	/* Perform soft reset */
+ 	regmap_write(rmap, TFA987X_SYS_CTRL0, TFA987X_SYS_CTRL0_I2CR_MSK);
+ 
++	if (rev == 0x0c74) {
++		unsigned int val = 0;
++		/* Unlock key 1 & key 2 */
++		regmap_write(rmap, 0x0f, 0x5a6b);
++		regmap_read(rmap, 0xfb, &val);
++		regmap_write(rmap, 0xa0, val ^ 0x005a);
++		/* Exact NXP TFA9874 rev 0x0c74 + OnePlus 7T speaker profile bitfields */
++		regmap_write(rmap, 0x02, 0x22c8);
++		regmap_update_bits(rmap, 0x04, GENMASK(1, 0), 0x1);
++		regmap_update_bits(rmap, 0x51, BIT(5), 0);
++		regmap_write(rmap, 0x52, 0x57dc);
++		regmap_write(rmap, 0x53, 0x003e);
++		regmap_write(rmap, 0x56, 0x0400);
++		regmap_update_bits(rmap, 0x58, GENMASK(8, 4), FIELD_PREP(GENMASK(8, 4), 1));
++		regmap_write(rmap, 0x61, 0x013c); /* TDMSPKG=4, TDMDCG=15 */
++		regmap_update_bits(rmap, 0x62, GENMASK(15, 14), 0); /* LNMODE=0 */
++		regmap_update_bits(rmap, 0x64, GENMASK(15, 14), FIELD_PREP(GENMASK(15, 14), 2)); /* LPM1MODE=2 */
++		regmap_write(rmap, 0x6f, 0x00a5);
++		regmap_update_bits(rmap, 0x6f, BIT(5), BIT(5));
++		regmap_write(rmap, 0x70, (i2c->addr == 0x35) ? 0x07d0 : 0x07d8);
++		regmap_update_bits(rmap, 0x70, BIT(9), BIT(9)); /* DCIE=1 */
++		regmap_write(rmap, 0x73, 0x0047);
++		regmap_write(rmap, 0x74, 0x50a8);
++		regmap_write(rmap, 0x75, 0x9028);
++		regmap_write(rmap, 0x76, 0x7ef0); /* DCVOF=30, DCVOS=63 */
++		regmap_write(rmap, 0x80, 0x0000);
++		regmap_write(rmap, 0x83, 0x0799);
++		regmap_write(rmap, 0x84, 0x0081);
++		regmap_update_bits(rmap, 0x85, BIT(1) | BIT(3) | BIT(4), BIT(1));
++		regmap_update_bits(rmap, 0x88, GENMASK(1, 0), 2);
++		regmap_update_bits(rmap, 0xc4, BIT(13), 0);
++		regmap_update_bits(rmap, 0xb0, BIT(5), 0);
++	}
++
+ 	/* Setup DC-DC Converter if we have configuration */
+ 	regmap_update_bits(rmap, TFA987X_SYS_CTRL0, TFA987X_SYS_CTRL0_DCDC_MSK,
+ 			   FIELD_PREP(TFA987X_SYS_CTRL0_DCDC_MSK,
+@@ -256,29 +294,29 @@ static int tfa987x_i2c_probe(struct i2c_client *i2c)
+ 	regmap_update_bits(rmap, TFA987X_AUDIO_CTRL,
+ 				 TFA987X_AUDIO_CTRL_DPSA_MSK, 0);
+ 
+-	/* Setup TDM 16 bit 1 slot config */
++	/* Setup exact OnePlus 7T TDM 32-bit / 64-BCLK 2-slot config (matches tfa98xx.cnt) */
+ 	regmap_update_bits(rmap, TFA987X_TDM_CFG0,
+ 				 TFA987X_TDM_CFG0_FSBCLKS_MSK,
+-				 FIELD_PREP(TFA987X_TDM_CFG0_FSBCLKS_MSK, 0));
++				 FIELD_PREP(TFA987X_TDM_CFG0_FSBCLKS_MSK, 2));
+ 	regmap_update_bits(rmap, TFA987X_TDM_CFG1,
+ 				 TFA987X_TDM_CFG1_NSLOTS_MSK |
+ 				 TFA987X_TDM_CFG1_SLOTBITS_MSK,
+ 				 FIELD_PREP(TFA987X_TDM_CFG1_NSLOTS_MSK, 1) |
+-				 FIELD_PREP(TFA987X_TDM_CFG1_SLOTBITS_MSK, 15));
++				 FIELD_PREP(TFA987X_TDM_CFG1_SLOTBITS_MSK, 31));
+ 	regmap_update_bits(rmap, TFA987X_TDM_CFG2,
+ 				 TFA987X_TDM_CFG2_SWIDTH_MSK,
+-				 FIELD_PREP(TFA987X_TDM_CFG2_SWIDTH_MSK, 15));
++				 FIELD_PREP(TFA987X_TDM_CFG2_SWIDTH_MSK, 31));
+ 
+-	/* No current/voltage sense over TDM */
++	/* Enable SPKE + DCE per OnePlus 7T speaker profile */
+ 	regmap_update_bits(rmap, TFA987X_TDM_CFG3,
+ 				 TFA987X_TDM_CFG3_SPKE_MSK |
+ 				 TFA987X_TDM_CFG3_DCE_MSK |
+ 				 TFA987X_TDM_CFG3_CSE_MSK |
+ 				 TFA987X_TDM_CFG3_VSE_MSK,
+-				 TFA987X_TDM_CFG3_SPKE_MSK);
++				 TFA987X_TDM_CFG3_SPKE_MSK | TFA987X_TDM_CFG3_DCE_MSK);
+ 	regmap_update_bits(rmap, TFA987X_TDM_CFG6,
+-				 TFA987X_TDM_CFG6_SPKS_MSK,
+-				 FIELD_PREP(TFA987X_TDM_CFG6_SPKS_MSK, 0));
++				 TFA987X_TDM_CFG6_SPKS_MSK | GENMASK(7, 4),
++				 (i2c->addr == 0x35) ? 0x0001 : 0x0010);
+ 
+ 	if ((rev & 0xff) == 0x72)
+ 		regmap_update_bits(rmap, TFA987X_MODE1_DET1,

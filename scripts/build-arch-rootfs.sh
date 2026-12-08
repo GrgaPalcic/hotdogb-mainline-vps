@@ -92,7 +92,7 @@ pacman -S --noconfirm --needed \
     python python-pip nodejs npm \
     tmux htop btop fastfetch curl wget jq vim nano rsync usbutils pciutils \
     polkit upower \
-    pipewire pipewire-pulse wireplumber \
+    alsa-utils alsa-ucm-conf pipewire pipewire-pulse wireplumber \
     mesa vulkan-freedreno vulkan-tools mesa-utils xorg-xwayland \
     plasma-desktop kwin kscreen konsole dolphin \
     plasma-nm plasma-pa bluedevil powerdevil xdg-desktop-portal-kde \
@@ -128,9 +128,25 @@ rm -rf tqftpserv
 git clone --depth 1 https://github.com/linux-msm/tqftpserv.git
 gcc -O2 -Wall -o /usr/bin/tqftpserv tqftpserv/tqftpserv.c tqftpserv/translate.c -lqrtr -lzstd
 
-echo "--- Building qbootctl ---"
+echo "--- Building qbootctl (with slot-B active GUID swap fix for linux-msm/qbootctl#4) ---"
 rm -rf qbootctl
 git clone --depth 1 https://github.com/linux-msm/qbootctl.git
+python3 - << 'PY'
+p = 'qbootctl/bootctrl_impl.c'
+s = open(p).read()
+old = """\t\tmemcpy(pentryA->type, active_guid, sizeof(pentryA->type));
+\t\tmemcpy(pentryB->type, inactive_guid, sizeof(pentryB->type));"""
+new = """\t\tif (slot == 0) {
+\t\t\tmemcpy(pentryA->type, active_guid, sizeof(pentryA->type));
+\t\t\tmemcpy(pentryB->type, inactive_guid, sizeof(pentryB->type));
+\t\t} else {
+\t\t\tmemcpy(pentryA->type, inactive_guid, sizeof(pentryA->type));
+\t\t\tmemcpy(pentryB->type, active_guid, sizeof(pentryB->type));
+\t\t}"""
+if old in s:
+    s = s.replace(old, new, 1)
+    open(p, 'w').write(s)
+PY
 gcc -O2 -Wall -Iqbootctl -o /usr/bin/qbootctl qbootctl/bootctrl_impl.c qbootctl/crc32.c qbootctl/gpt-utils.c qbootctl/qbootctl.c qbootctl/ufs-bsg.c
 
 rm -rf /tmp/qcom-build
@@ -144,7 +160,16 @@ make -C "$KERNEL_SRC" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
 mkdir -p "$ROOTFS/usr/lib/firmware"
 if [ -d "$MIGRATE_DIR/lib/firmware" ]; then
     cp -a "$MIGRATE_DIR/lib/firmware/." "$ROOTFS/usr/lib/firmware/"
-    echo "Copied verified HD1901 firmware (modem, cdsp, venus, adreno, WCN3990 board-2.bin, QCA BT)"
+    echo "Copied verified HD1901 firmware (modem, cdsp, adsp, venus, adreno, WCN3990 board-2.bin, QCA BT)"
+fi
+
+# Install OnePlus 7T ALSA UCM2 profile (Built-in Stereo Speakers on MultiMedia1 / QUAT_MI2S_RX)
+if [ -d "$REPO_DIR/rootfs-overlay/usr/share/alsa/ucm2/Qualcomm/sm8250" ]; then
+    mkdir -p "$ROOTFS/usr/share/alsa/ucm2/Qualcomm/sm8250" "$ROOTFS/usr/share/alsa/ucm2/conf.d/sm8250"
+    cp -a "$REPO_DIR/rootfs-overlay/usr/share/alsa/ucm2/Qualcomm/sm8250/OnePlus-7T"*.conf \
+        "$ROOTFS/usr/share/alsa/ucm2/Qualcomm/sm8250/"
+    ln -sf ../../Qualcomm/sm8250/OnePlus-7T.conf \
+        "$ROOTFS/usr/share/alsa/ucm2/conf.d/sm8250/OnePlus 7T.conf"
 fi
 
 echo "=== [6/8] Configuring hostname, locale, user ($DEV_USER), SSH, Wi-Fi, Bluetooth, and modprobe ==="

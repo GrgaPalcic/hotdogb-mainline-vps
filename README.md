@@ -1,13 +1,13 @@
 # OnePlus 7T (`hotdogb` / `HD1901`) — Mainline Linux 7.0 Bare-Metal VPS
 
 [![Linux Kernel](https://img.shields.io/badge/Linux-7.0.0--mainline-blue?logo=linux)](https://gitlab.nura.eco/soc/qualcomm-sm8150/linux)
-[![OS](https://img.shields.io/badge/OS-Alpine%203.21%20ARM64-0D597F?logo=alpinelinux)](https://alpinelinux.org/)
-[![Docker](https://img.shields.io/badge/Docker-27.3.1%20Native-2496ED?logo=docker)](https://www.docker.com/)
+[![OS](https://img.shields.io/badge/OS-Arch%20Linux%20ARM%20%2F%20Alpine-1793D1?logo=archlinux)](https://archlinuxarm.org/)
+[![Docker](https://img.shields.io/badge/Docker-29.10%20Native-2496ED?logo=docker)](https://www.docker.com/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-Turn a **OnePlus 7T (`HD1901` / `hotdogb`, Qualcomm Snapdragon 855+ SM8150-AC, 8 cores / 8 GB RAM / 128 GB UFS 3.0)** into a **standalone, bare-metal Mainline Linux 7.0.0 VPS** that boots directly from OnePlus ABL — no Android, no Termux/chroot, no EDK II/GRUB, and no PC tether required.
+Turn a **OnePlus 7T (`HD1901` / `hotdogb`, Qualcomm Snapdragon 855+ SM8150-AC, 8 cores / 8 GB RAM / 128 GB UFS 3.0)** into a **standalone, bare-metal Mainline Linux 7.0.0 VPS & on-demand desktop** that boots directly from OnePlus ABL — no Android, no Termux/chroot, no EDK II/GRUB, and no PC tether required.
 
-Built as a **0.63 W idle** fanless ARM64 home server with a **built-in battery UPS**, **24/7 hardware charge-limit protection (50–60% + 45 °C cutoff)**, **native Docker 27.3.1**, **Adreno 640 Vulkan 1.3 GPU**, **Hexagon 690 CDSP**, **780 Mbps 5 GHz Wi-Fi**, **Bluetooth 5.1**, **USB-C DisplayPort / HDMI Alt-Mode**, **hands-free Dual-Linux Slot A/B watchdog rollback**, and a **native 90 Hz 1080×2400 OLED touch status screen** with hardware backlight dimming and true MIPI DSI DPMS sleep.
+Built as a **0.63 W idle** fanless ARM64 home server with **Arch Linux ARM (`systemd`)** (plus legacy Alpine 3.21 builder), a **built-in battery UPS**, **24/7 hardware charge-limit protection (50–60% + 45 °C cutoff)**, **native Docker 29.10**, **Adreno 640 Turnip Vulkan 1.3 GPU**, **Venus 4K H.264/HEVC hardware decode & encode**, **built-in dual NXP TFA9874 stereo speakers + PipeWire + USB-C / DisplayPort audio**, **Hexagon 690 CDSP**, **780 Mbps 5 GHz Wi-Fi**, **Bluetooth 5.1**, **on-demand GPU-accelerated KDE Plasma 6.6.4 Wayland over USB-C DisplayPort/HDMI (`2560×1440 @ 60 Hz`)**, **hands-free Dual-Linux Slot A/B watchdog rollback**, and a **native 90 Hz 1080×2400 OLED touch status screen**.
 
 ---
 
@@ -18,17 +18,18 @@ Built as a **0.63 W idle** fanless ARM64 home server with a **built-in battery U
 | **Direct ABL Boot** | ✅ | Boots straight from OnePlus ABL into hardened `Linux 7.0.0-hotdogb-vps+` (header v2, AVB, clean 143 B cmdline with **zero** `*_ignore_unused`, stripped HD1901 DTBO with 0 SPMI/`sdhc_2` conflicts) |
 | **8× Kryo 485 CPU (`schedutil`)** | ✅ | 4× A55 (1.79 GHz) + 3× A76 (2.42 GHz) + 1× Prime A76 (**2.96 GHz SM8150-AC boost**, 0 voltage errors) + `hotdogb-thermal-cap` 4-tier TSENS/battery daemon |
 | **PSCI CPU Idle & Idle Power** | ✅ | `WFI` + `cpu-sleep-0-0` active across all 3 clusters; **0.63 W** whole-system idle draw (DPMS off, 5 GHz Wi-Fi + Docker + USB active) |
-| **Adreno 640 GPU (`msm` + Turnip)** | ✅ | `/dev/dri/renderD128` + GMU v2.0.261 (`257..675 MHz` devfreq), Mesa **Turnip Vulkan 1.3** compute verified live (**92.5 GFLOPS** FP32 FMA, 0 SMMU faults) |
-| **Hexagon 690 CDSP (`fastrpc`)** | ✅ | `remoteproc1` (`cdsp.mdt` + 16 MiB `<4 GiB` `fastrpc_mem` + 8 IOMMU CBs), `/dev/fastrpc-cdsp` verified live (`FASTRPC_IOCTL_INIT_ATTACH -> OK`, 0 faults) |
-| **8 GB RAM + 2 GiB ZRAM + 128 GB UFS 3.0** | ✅ | 7.2 GiB usable RAM + 2 GiB `zram0` swap; **95.7 GB ext4** on `PARTNAME=userdata` (**177 MB/s** fsync writes, `UFS_HS_G3` + `UFS_PM_LVL_0`, 0 errors) |
+| **Adreno 640 GPU (`msm` + Turnip)** | ✅ | `/dev/dri/renderD128` + GMU v2.0.261 (`257..675 MHz` devfreq), Mesa **26.3 Turnip Vulkan 1.3 / Freedreno** verified live (**92.5 GFLOPS** FP32 FMA, 0 SMMU faults) |
+| **Hexagon 690 CDSP & ADSP** | ✅ | `remoteproc1` (`cdsp.mdt`, `/dev/fastrpc-cdsp` verified live) + `remoteproc2` (`adsp.mdt`, QDSP6 APR audio services running) |
+| **Built-In Stereo Speakers & Audio** | ✅ | Dual **NXP TFA9874 (`0x0c74`)** amplifiers on `i2c4` (`0x34`/`0x35`) over `QUATERNARY_MI2S_RX` `SD1` (`gpio140`, `3.072 MHz` `S24_LE`) + ALSA UCM2 + **PipeWire / WirePlumber** + `snd-usb-audio` + `DISPLAY_PORT_RX` (`DP0 Jack`) + Bluetooth audio |
+| **8 GB RAM + 2 GiB ZRAM + 128 GB UFS 3.0** | ✅ | 7.2 GiB usable RAM + 2 GiB zstd `zram0` swap; **96 GB ext4** on `PARTNAME=userdata` (**177 MB/s** fsync writes, `UFS_HS_G3` + `UFS_PM_LVL_0`, 0 errors) |
 | **Native 90 Hz OLED + S3706A Touch** | ✅ | Qualcomm MDSS/DPU (`0x50000001`) + MIPI DSI `samsung,sofef03f` (**1080×2400 @ 90 Hz**, `underrun=0`), LP hardware backlight (`0..1023`), true DPMS power-off, Synaptics `S3706A` touch |
-| **USB-C PD 3.0 + DisplayPort / HDMI Alt-Mode** | ✅ | `pm8150b_typec` (`port0`: `dual`, PD 3.0, SVID `ff01` / VDO `0x00001c46` active), `mdss_dp` (`card1-DP-1`, 2-lane HBR2 DP/HDMI out via USB-C adapters/docks), `fsa4480`, `xhci-hcd`, `r8152`, composite NCM `172.16.42.1/24` + `ttyGS0` |
-| **WCN3990 Wi-Fi (2.4 & 5 GHz)** | ✅ | `rmtfs` + `tqftpserv` + `qcom_q6v5_mss` + `ath10k_snoc` with device's own packed `board-2.bin` (`wlan0`, **780 Mbps 80 MHz 5 GHz** verified live) |
-| **WCN3990 Bluetooth 5.1 (`btqca`)** | ✅ | `uart13` (`ttyHS0` + `hci_uart` + `btqca`, `crbtfw21.tlv`/`crnv21.bin` from `bluetooth_b`), `BlueZ 5.79`, `hotdogb-bt-init` deterministic BD_ADDR, live BR/EDR + BLE scanning verified |
-| **Native Docker + Firewall + Hardening** | ✅ | **Docker 27.3.1** + Compose (`overlay2`, `cgroupfs v2`), boot-runlevel Docker-safe `nftables` (rate-limited SSH, WAN->Docker block), `STACKPROTECTOR_STRONG` + `HARDENED_USERCOPY` + `FORTIFY_SOURCE` + `SLAB_FREELIST_*`, WireGuard & Tailscale |
+| **USB-C PD 3.0 + On-Demand KDE Plasma 6.6.4 DP Desktop** | ✅ | `pm8150b_typec` (`port0`: `dual`, PD 3.0, SVID `ff01`), `mdss_dp` (`DP-1`, 2-lane HBR2), **GPU-accelerated KDE Plasma 6.6.4 Wayland (`2560×1440 @ 60 Hz`, 0 underruns, 0 GPU faults)** auto-launched on monitor plug-in and torn down cleanly via systemd cgroup on unplug |
+| **WCN3990 Wi-Fi (2.4 & 5 GHz)** | ✅ | `rmtfs` + `tqftpserv` + `qcom_q6v5_mss` + `ath10k_snoc` with device's own packed `board-2.bin` (**780 Mbps 80 MHz 5 GHz**, pinned MAC for stable DHCP) |
+| **WCN3990 Bluetooth 5.1 (`btqca`)** | ✅ | `uart13` (`ttyHS0` + `hci_uart` + `btqca`, `crbtfw21.tlv`/`crnv21.bin` from `bluetooth_b`), BlueZ, deterministic BD_ADDR, live BT keyboard + mouse + audio verified |
+| **Native Docker + Firewall + Hardening** | ✅ | **Docker 29.10** + Compose (`overlayfs`, `systemd` cgroup v2), Docker-safe `nftables`, `STACKPROTECTOR_STRONG` + `HARDENED_USERCOPY` + `FORTIFY_SOURCE` + `SLAB_FREELIST_*`, WireGuard & Tailscale |
 | **24/7 Battery Charge Guard** | ✅ | `bq27411-0` fuel gauge + `pm8150b-charger` SMB5 live hardware charge-cutoff (**50–60%** cap + **45 °C** cutoff without dropping USB) |
-| **Dual-Linux Slot A/B Rollback** | ✅ | Stress-tested hands-free (`panic=3` crash loop on Slot `_b` -> ABL marked `_b` unbootable & auto-recovered to Golden Slot `_a` in ~65s, 0 button presses) |
-| **Qualcomm Venus VPU (`#3`)** | ✅ | SM8150 Iris1 (`VIDEO.IR.1.2`, hw `5.10.2f`): **1080p & 4K H.264 + HEVC hardware decode verified live** (`h264_v4l2m2m` / `hevc_v4l2m2m`, 0 SMMU faults); `venc` awaits upstream CVP/FastCVPD |
+| **Dual-Linux Slot A/B Rollback** | ✅ | Stress-tested hands-free (`panic=3` crash loop on Slot `_b` -> ABL marked `_b` unbootable & auto-recovered to Golden Slot `_a` in ~65s, 0 button presses) + patched `qbootctl` fixing upstream slot-B GUID swap bug |
+| **Qualcomm Venus VPU (Iris1)** | ✅ | SM8150 Iris1 (`VIDEO.IR.1.2`): **1080p & 4K H.264 + HEVC + 720p VP8 hardware decode AND encode verified live** (0 SMMU faults, clean `rmmod`/`modprobe` hot-reload) |
 
 ---
 
