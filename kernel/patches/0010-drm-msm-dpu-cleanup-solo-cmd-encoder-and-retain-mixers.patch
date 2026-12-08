@@ -1,0 +1,170 @@
+From: Ivana <ivana.djajic99@gmail.com>
+Subject: [PATCH] drm/msm/dpu: clean up SOLO CMD encoder and retain programmed mixers
+
+On active-CTL DPU hardware (DPU 5.0+, such as SM8150), disabling a SOLO
+command-mode encoder (e.g. a DSC-enabled MIPI DSI panel) only disables
+tearcheck, unbinds the interface pingpong mux without flushing CTL, and
+never invokes dpu_encoder_helper_phys_cleanup().
+
+As a result, PINGPONG blocks retain PP_DSC_MODE = 1, DSC blocks remain
+enabled and bound to those pingpongs, and CTL retains CTL_INTF_ACTIVE and
+CTL_DSC_ACTIVE bits from the disabled command-mode display. When an
+uncompressed video-mode display (such as DisplayPort) subsequently
+allocates the same CTL and PINGPONG pair, dpu_hw_ctl_intf_cfg_v1() ORs
+its bits onto the stale masks and leaves PP_DSC_MODE asserted, starving
+the video interface into continuous FIFO underruns.
+
+Additionally, dpu_encoder_helper_reset_mixers() looks up assigned mixers
+from the post-swap global state, which may have already released or
+reassigned the outgoing mixers during an atomic handoff, and
+dpu_encoder_virt_atomic_mode_set() does not clear stale hw_dsc[] tail
+entries above num_dsc.
+
+Fix this by:
+1. Retaining the programmed hw_lm[] pointers at atomic_mode_set time and
+   iterating them in dpu_encoder_helper_reset_mixers().
+2. Clearing stale hw_dsc[] tail slots in dpu_encoder_virt_atomic_mode_set()
+   and removing the unused mode_3d read during phys cleanup.
+3. Calling dpu_encoder_helper_phys_cleanup() (preceded by
+   clear_pending_flush()) from dpu_encoder_phys_cmd_disable() for
+   ENC_ROLE_SOLO encoders on active-CTL hardware (ctl->ops.reset_intf_cfg).
+
+Signed-off-by: Ivana <ivana.djajic99@gmail.com>
+---
+ drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c          | 31 ++++++++++++--------
+ drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_cmd.c |  8 +++--
+ 2 files changed, 23 insertions(+), 16 deletions(-)
+
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+index 000000000000..111111111111 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+@@ -133,6 +133,7 @@ enum dpu_enc_rc_states {
+  * @cur_master:		Pointer to the current master in this mode. Optimization
+  *			Only valid after enable. Cleared as disable.
+  * @cur_slave:		As above but for the slave encoder.
++ * @hw_lm:		Mixers programmed at mode set, retained for teardown.
+  * @hw_pp:		Handle to the pingpong blocks used for the display. No.
+  *			pingpong blocks can be different than num_phys_encs.
+  * @hw_cwb:		Handle to the CWB muxes used for concurrent writeback
+@@ -182,6 +183,7 @@ struct dpu_encoder_virt {
+ 	struct dpu_encoder_phys *phys_encs[MAX_PHYS_ENCODERS_PER_VIRTUAL];
+ 	struct dpu_encoder_phys *cur_master;
+ 	struct dpu_encoder_phys *cur_slave;
++	struct dpu_hw_mixer *hw_lm[CRTC_DUAL_MIXERS];
+ 	struct dpu_hw_pingpong *hw_pp[MAX_CHANNELS_PER_ENC];
+ 	struct dpu_hw_cwb *hw_cwb[MAX_CWB_PER_ENC];
+ 	struct dpu_hw_dsc *hw_dsc[MAX_CHANNELS_PER_ENC];
+@@ -1157,6 +1159,7 @@ static void dpu_encoder_virt_atomic_mode_set(struct drm_encoder *drm_enc,
+ 	struct msm_drm_private *priv;
+ 	struct dpu_kms *dpu_kms;
+ 	struct dpu_global_state *global_state;
++	struct dpu_crtc_state *cstate = to_dpu_crtc_state(crtc_state);
+ 	struct dpu_hw_blk *hw_pp[MAX_CHANNELS_PER_ENC];
+ 	struct dpu_hw_blk *hw_ctl[MAX_CHANNELS_PER_ENC];
+ 	struct dpu_hw_blk *hw_dsc[MAX_CHANNELS_PER_ENC];
+@@ -1189,6 +1192,9 @@ static void dpu_encoder_virt_atomic_mode_set(struct drm_encoder *drm_enc,
+ 
+ 	trace_dpu_enc_mode_set(DRMID(drm_enc));
+ 
++	for (i = 0; i < ARRAY_SIZE(dpu_enc->hw_lm); i++)
++		dpu_enc->hw_lm[i] = i < cstate->num_mixers ? cstate->mixers[i].hw_lm : NULL;
++
+ 	/* Query resource that have been reserved in atomic check step. */
+ 	if (is_cwb_encoder) {
+ 		num_pp = dpu_rm_get_assigned_resources(&dpu_kms->rm, global_state,
+@@ -1227,6 +1233,8 @@ static void dpu_encoder_virt_atomic_mode_set(struct drm_encoder *drm_enc,
+ 		dpu_enc->hw_dsc[i] = to_dpu_hw_dsc(hw_dsc[i]);
+ 		dsc_mask |= BIT(dpu_enc->hw_dsc[i]->idx - DSC_0);
+ 	}
++	for (; i < ARRAY_SIZE(dpu_enc->hw_dsc); i++)
++		dpu_enc->hw_dsc[i] = NULL;
+ 
+ 	dpu_enc->dsc_mask = dsc_mask;
+ 
+@@ -2178,32 +2186,29 @@ void dpu_encoder_helper_split_config(
+ 
+ static void dpu_encoder_helper_reset_mixers(struct dpu_encoder_phys *phys_enc)
+ {
+-	int i, num_lm;
+-	struct dpu_global_state *global_state;
+-	struct dpu_hw_blk *hw_lm[2];
+-	struct dpu_hw_mixer *hw_mixer[2];
++	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(phys_enc->parent);
+ 	struct dpu_hw_ctl *ctl = phys_enc->hw_ctl;
++	int i;
+ 
+ 	/* reset all mixers for this encoder */
+ 	if (ctl->ops.clear_all_blendstages)
+ 		ctl->ops.clear_all_blendstages(ctl);
+ 
+-	global_state = dpu_kms_get_existing_global_state(phys_enc->dpu_kms);
++	for (i = 0; i < ARRAY_SIZE(dpu_enc->hw_lm); i++) {
++		struct dpu_hw_mixer *lm = dpu_enc->hw_lm[i];
+ 
+-	num_lm = dpu_rm_get_assigned_resources(&phys_enc->dpu_kms->rm, global_state,
+-		phys_enc->parent->crtc, DPU_HW_BLK_LM, hw_lm, ARRAY_SIZE(hw_lm));
++		if (!lm)
++			break;
+ 
+-	for (i = 0; i < num_lm; i++) {
+-		hw_mixer[i] = to_dpu_hw_mixer(hw_lm[i]);
+ 		if (ctl->ops.update_pending_flush_mixer)
+-			ctl->ops.update_pending_flush_mixer(ctl, hw_mixer[i]->idx);
++			ctl->ops.update_pending_flush_mixer(ctl, lm->idx);
+ 
+ 		/* clear all blendstages */
+ 		if (ctl->ops.setup_blendstage)
+-			ctl->ops.setup_blendstage(ctl, hw_mixer[i]->idx, NULL);
++			ctl->ops.setup_blendstage(ctl, lm->idx, NULL);
+ 
+-		if (hw_mixer[i]->ops.clear_all_blendstages)
+-			hw_mixer[i]->ops.clear_all_blendstages(hw_mixer[i]);
++		if (lm->ops.clear_all_blendstages)
++			lm->ops.clear_all_blendstages(lm);
+ 
+ 		if (ctl->ops.set_active_lms)
+ 			ctl->ops.set_active_lms(ctl, NULL);
+@@ -2324,8 +2329,6 @@ void dpu_encoder_helper_phys_cleanup(struct dpu_encoder_phys *phys_enc)
+ 		dpu_enc->dsc = NULL;
+ 	}
+ 
+-	intf_cfg.stream_sel = 0; /* Don't care value for video mode */
+-	intf_cfg.mode_3d = dpu_encoder_helper_get_3d_blend_mode(phys_enc);
+ 	intf_cfg.dsc = dpu_encoder_helper_get_dsc(phys_enc);
+ 	intf_cfg.cwb = dpu_enc->cwb_mask;
+ 
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_cmd.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_cmd.c
+index 000000000000..111111111111 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_cmd.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_cmd.c
+@@ -532,7 +532,7 @@ static void dpu_encoder_phys_cmd_disable(struct dpu_encoder_phys *phys_enc)
+ {
+ 	struct dpu_encoder_phys_cmd *cmd_enc =
+ 		to_dpu_encoder_phys_cmd(phys_enc);
+-	struct dpu_hw_ctl *ctl;
++	struct dpu_hw_ctl *ctl = phys_enc->hw_ctl;
+ 
+ 	if (phys_enc->enable_state == DPU_ENC_DISABLED) {
+ 		DPU_ERROR_CMDENC(cmd_enc, "already disabled\n");
+@@ -560,14 +560,16 @@ static void dpu_encoder_phys_cmd_disable(struct dpu_encoder_phys *phys_enc)
+ 			phys_enc->hw_pp->ops.disable_tearcheck(phys_enc->hw_pp);
+ 	}
+ 
+-	if (phys_enc->hw_intf->ops.bind_pingpong_blk) {
++	if (phys_enc->split_role == ENC_ROLE_SOLO && ctl->ops.reset_intf_cfg) {
++		ctl->ops.clear_pending_flush(ctl);
++		dpu_encoder_helper_phys_cleanup(phys_enc);
++	} else if (phys_enc->hw_intf->ops.bind_pingpong_blk) {
+ 		phys_enc->hw_intf->ops.bind_pingpong_blk(
+ 				phys_enc->hw_intf,
+ 				PINGPONG_NONE);
+ 
+-		ctl = phys_enc->hw_ctl;
+ 		ctl->ops.update_pending_flush_intf(ctl, phys_enc->hw_intf->idx);
+ 	}
+ 
+ 	phys_enc->enable_state = DPU_ENC_DISABLED;
+ }
+-- 
+2.47.0

@@ -20,11 +20,11 @@ Built as a **0.63 W idle** fanless ARM64 home server with **Arch Linux ARM (`sys
 | **PSCI CPU Idle & Idle Power** | ✅ | `WFI` + `cpu-sleep-0-0` active across all 3 clusters; **0.63 W** whole-system idle draw (DPMS off, 5 GHz Wi-Fi + Docker + USB active) |
 | **Adreno 640 GPU (`msm` + Turnip)** | ✅ | `/dev/dri/renderD128` + GMU v2.0.261 (`257..675 MHz` devfreq), Mesa **26.3 Turnip Vulkan 1.3 / Freedreno** verified live (**92.5 GFLOPS** FP32 FMA, 0 SMMU faults) |
 | **Hexagon 690 CDSP & ADSP** | ✅ | `remoteproc1` (`cdsp.mdt`, `/dev/fastrpc-cdsp` verified live) + `remoteproc2` (`adsp.mdt`, QDSP6 APR audio services running) |
-| **Built-In Stereo Speakers & Audio** | ✅ | Dual **NXP TFA9874 (`0x0c74`)** amplifiers on `i2c4` (`0x34`/`0x35`) over `QUATERNARY_MI2S_RX` `SD1` (`gpio140`, `3.072 MHz` `S24_LE`) + ALSA UCM2 + **PipeWire / WirePlumber** + `snd-usb-audio` + `DISPLAY_PORT_RX` (`DP0 Jack`) + Bluetooth audio |
+| **Built-In Stereo Speakers & Audio** | ✅ | Dual **NXP TFA9874 (`0x0c74`)** amplifiers on `i2c4` (`0x34`/`0x35`) over `QUATERNARY_MI2S_RX` `SD1` (`gpio140`, `3.072 MHz` `S24_LE`) + ALSA UCM2 + **PipeWire / WirePlumber (`S16LE 48 kHz`)** + reliable cold-boot ADSP/PDR audio (`0012`+`0013`) + `snd-usb-audio` + Bluetooth audio |
 | **8 GB RAM + 2 GiB ZRAM + 128 GB UFS 3.0** | ✅ | 7.2 GiB usable RAM + 2 GiB zstd `zram0` swap; **96 GB ext4** on `PARTNAME=userdata` (**177 MB/s** fsync writes, `UFS_HS_G3` + `UFS_PM_LVL_0`, 0 errors) |
 | **Native 90 Hz OLED + S3706A Touch** | ✅ | Qualcomm MDSS/DPU (`0x50000001`) + MIPI DSI `samsung,sofef03f` (**1080×2400 @ 90 Hz**, `underrun=0`), LP hardware backlight (`0..1023`), true DPMS power-off, Synaptics `S3706A` touch |
-| **USB-C PD 3.0 + On-Demand KDE Plasma 6.6.4 DP Desktop** | ✅ | `pm8150b_typec` (`port0`: `dual`, PD 3.0, SVID `ff01`), `mdss_dp` (`DP-1`, 2-lane HBR2), **GPU-accelerated KDE Plasma 6.6.4 Wayland (`2560×1440 @ 60 Hz`, 0 underruns, 0 GPU faults)** auto-launched on monitor plug-in and torn down cleanly via systemd cgroup on unplug |
-| **WCN3990 Wi-Fi (2.4 & 5 GHz)** | ✅ | `rmtfs` + `tqftpserv` + `qcom_q6v5_mss` + `ath10k_snoc` with device's own packed `board-2.bin` (**780 Mbps 80 MHz 5 GHz**, pinned MAC for stable DHCP) |
+| **USB-C PD 3.0 + On-Demand KDE Plasma 6.6.4 DP Desktop** | ✅ | `pm8150b_typec` (`port0`: `dual`, PD 3.0, SVID `ff01`), `mdss_dp` (`DP-1`, 2-lane HBR2), **GPU-accelerated KDE Plasma 6.6.4 Wayland (`2560×1440 @ 60 Hz`, `perf_mode=0`, 0 underruns, 0 GPU faults)** with clean kernel-level `DSI-1` <-> `DP-1` switching (`0010`+`0011`) and systemd cgroup teardown on unplug |
+| **WCN3990 Wi-Fi (2.4 & 5 GHz)** | ✅ | `rmtfs` + `tqftpserv` + `qcom_q6v5_mss` + `ath10k_snoc` with device's own packed `board-2.bin` (**780 Mbps 80 MHz 5 GHz**, deterministic stable MAC + `wifi.powersave=2` for low-latency 24/7 SSH) |
 | **WCN3990 Bluetooth 5.1 (`btqca`)** | ✅ | `uart13` (`ttyHS0` + `hci_uart` + `btqca`, `crbtfw21.tlv`/`crnv21.bin` from `bluetooth_b`), BlueZ, deterministic BD_ADDR, live BT keyboard + mouse + audio verified |
 | **Native Docker + Firewall + Hardening** | ✅ | **Docker 29.10** + Compose (`overlayfs`, `systemd` cgroup v2), Docker-safe `nftables`, `STACKPROTECTOR_STRONG` + `HARDENED_USERCOPY` + `FORTIFY_SOURCE` + `SLAB_FREELIST_*`, WireGuard & Tailscale |
 | **24/7 Battery Charge Guard** | ✅ | `bq27411-0` fuel gauge + `pm8150b-charger` SMB5 live hardware charge-cutoff (**50–60%** cap + **45 °C** cutoff without dropping USB) |
@@ -153,12 +153,20 @@ See [docs/MAINLINE-VPS-GUIDE.md](docs/MAINLINE-VPS-GUIDE.md) for the complete en
 ├── kernel/
 │   ├── config-hotdogb-base.aarch64                         # Base SM8150 ARM64 kernel config
 │   └── patches/
-│       ├── 0000-hotdogb-abl-head-and-ufs-quirks.patch      # ABL direct-entry head.S + APSS WDT disable + UFS HS-G3/DMA32/VPD
-│       ├── 0001-rmi4-irq-error-backoff.patch               # Synaptics S3706A touch IRQ storm backoff
-│       ├── 0002-hotdogb-legacy-kmalloc-dma-alignment.patch # 128-byte kmalloc DMA alignment (UFS stability)
-│       ├── 0003-media-venus-add-sm8150-support.patch       # SM8150 Iris1 Venus VPU (4K/1080p H.264 & HEVC hw decode)
-│       ├── 0004-drm-msm-dsi-hotdogb-dsc-and-noncontinuous-clock.patch # DSC all-slices-in-pkt + clear ABL continuous-clock
-│       └── 0005-drm-panel-samsung-sofef03f.patch           # Samsung SOFEF03F 60/90 Hz OLED + LP backlight + DPMS
+│       ├── 0000-hotdogb-abl-head-and-ufs-quirks.patch                    # ABL direct-entry head.S + APSS WDT disable + UFS HS-G3/DMA32/VPD
+│       ├── 0001-rmi4-irq-error-backoff.patch                             # Synaptics S3706A touch IRQ storm backoff
+│       ├── 0002-hotdogb-legacy-kmalloc-dma-alignment.patch               # 128-byte kmalloc DMA alignment (UFS stability)
+│       ├── 0003-media-venus-add-sm8150-support.patch                     # SM8150 Iris1 Venus VPU (4K/1080p H.264 & HEVC hw decode)
+│       ├── 0004-drm-msm-dsi-hotdogb-dsc-and-noncontinuous-clock.patch    # DSC all-slices-in-pkt + clear ABL continuous-clock
+│       ├── 0005-drm-panel-samsung-sofef03f.patch                         # Samsung SOFEF03F 60/90 Hz OLED + LP backlight + DPMS
+│       ├── 0006-clk-qcom-videocc-sm8150-gdsc-hwctrl-and-retain-ff.patch  # SM8150 Venus GDSC hwctrl + retain_ff_enable
+│       ├── 0007-iommu-arm-smmu-qcom-sm8150-venus-actlr.patch             # SM8150 Venus SMMU ACTLR configuration
+│       ├── 0008-asoc-qcom-sm8250-add-quaternary-mi2s-rx.patch            # QUATERNARY_MI2S_RX 3.072 MHz IBIT + S24_LE fixup
+│       ├── 0009-asoc-tfa9872-fix-dcdc-and-add-tfa9874-support.patch      # TFA9874 (0x0c74) stereo speaker support + DCDC fixes
+│       ├── 0010-drm-msm-dpu-cleanup-solo-cmd-encoder-and-retain-mixers.patch # Active-CTL CMD encoder cleanup + mixer retention on DSI<->DP switch
+│       ├── 0011-drm-msm-dpu-address-dsc-pp-controls-by-dsc-index.patch   # Address DPU DSC/PP active/enable controls by DSC index
+│       ├── 0012-rpmsg-glink-apr-advertise-intents-before-probe.patch     # Advertise base GLINK RX intents before APR probe/PDR lookup
+│       └── 0013-arm64-dts-qcom-sm8150-add-apr-audio-protection-domain.patch # Add msm/adsp/audio_pd protection-domain to SM8150 APR services
 ├── scripts/
 │   ├── build-kernel-7.0.sh           # Auto-clones Nura SM8150 kernel, applies patches & builds Image/modules
 │   ├── build-filtered-dtbo.py        # Stock HD1901 DTBO filter (drops SPMI/UFS/sdhc_2/pcie0 conflicts, 4096-aligned, AVB)

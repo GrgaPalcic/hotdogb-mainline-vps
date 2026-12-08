@@ -1,0 +1,379 @@
+From: Ivana <ivana.djajic99@gmail.com>
+Subject: [PATCH] rpmsg: glink: apr: advertise base RX intents before APR probe
+
+On Qualcomm SM8150, rpmsg_dev_probe() opens the GLINK apr_audio_svc
+channel, invokes apr_probe(), and only afterwards calls
+rpdev->ops->announce_create() (qcom_glink_announce_create()) to
+advertise the base set of local RX intents.
+
+If an APR child probes synchronously during apr_probe() (for example
+when qcom,protection-domain is absent), or if a fast PDR UP callback
+fires on another CPU before rpmsg_dev_probe() reaches announce_create(),
+APR transmits its first command (such as AVCS_CMD_GET_FWK_VERSION)
+ahead of any local RX intent advertisements in the SMEM TX FIFO. On
+SM8150 ADSP firmware this triggers a reproducible FIFO stall consistent
+with a circular wait: the remote emits RX_INTENT_REQ and stops advancing
+the Linux-to-ADSP TX tail at the first APR command, leaving the later
+base intents and RX_INTENT_REQ_ACK unconsumed and causing sysmon and
+q6afe timeouts.
+
+Add an optional rpmsg_driver.prepare_rx() hook that initializes receive
+state before default endpoint creation so rpmsg_core can run
+announce_create() before rpdrv->probe(). On an intent-backed GLINK APR
+channel, initialize the router's receive state before publishing its
+callback, and require successful enqueueing of the configured base
+intents before registering any PDR lookup or APR child:
+
+- rpmsg_core: invoke optional prepare_rx() before rpmsg_create_ept() and
+  run announce_create() before rpdrv->probe() for opted-in drivers,
+  pairing with announce_destroy() on probe failure.
+- qcom_glink_native: return qcom_glink_tx() errors from
+  qcom_glink_advertise_intent(), hold channel->recv_lock while
+  publishing endpoint callbacks, require intent allocation and TX
+  success when prepare_rx is set, and avoid recursive rpdev removal in
+  qcom_glink_destroy_ept() when destroying the default endpoint under
+  the device lock.
+- apr: split RX setup into apr_prepare_rx() with devm-managed workqueue
+  teardown, serialize RX shutdown via rx_stopped and list_splice_init(),
+  and register PDR lookups and children only in apr_probe().
+
+Signed-off-by: Ivana <ivana.djajic99@gmail.com>
+---
+diff --git a/drivers/rpmsg/qcom_glink_native.c b/drivers/rpmsg/qcom_glink_native.c
+index 9ef17c2e4..3c2ca0987 100644
+--- a/drivers/rpmsg/qcom_glink_native.c
++++ b/drivers/rpmsg/qcom_glink_native.c
+@@ -739,9 +739,7 @@ static int qcom_glink_advertise_intent(struct qcom_glink *glink,
+ 				       channel->lcid, channel->rcid,
+ 				       cmd.count, cmd.size, cmd.liid);
+ 
+-	qcom_glink_tx(glink, &cmd, sizeof(cmd), NULL, 0, true);
+-
+-	return 0;
++	return qcom_glink_tx(glink, &cmd, sizeof(cmd), NULL, 0, true);
+ }
+ 
+ static struct glink_core_rx_intent *
+@@ -1349,10 +1347,12 @@ static struct rpmsg_endpoint *qcom_glink_create_ept(struct rpmsg_device *rpdev,
+ 	}
+ 
+ 	ept = &channel->ept;
++	spin_lock_irqsave(&channel->recv_lock, flags);
+ 	ept->rpdev = rpdev;
+ 	ept->cb = cb;
+ 	ept->priv = priv;
+ 	ept->ops = &glink_endpoint_ops;
++	spin_unlock_irqrestore(&channel->recv_lock, flags);
+ 
+ 	return ept;
+ }
+@@ -1365,17 +1365,22 @@ static int qcom_glink_announce_create(struct rpmsg_device *rpdev)
+ 	struct glink_core_rx_intent *intent;
+ 	const struct property *prop = NULL;
+ 	__be32 defaults[] = { cpu_to_be32(SZ_1K), cpu_to_be32(5) };
++	bool required = !!to_rpmsg_driver(rpdev->dev.driver)->prepare_rx;
+ 	int num_intents;
+ 	int num_groups = 1;
+ 	__be32 *val = defaults;
+-	int size;
++	int size, ret;
+ 
+-	if (glink->intentless || !completion_done(&channel->open_ack))
++	if (glink->intentless)
+ 		return 0;
++	if (!completion_done(&channel->open_ack))
++		return required ? -ENOTCONN : 0;
+ 
+ 	prop = of_find_property(np, "qcom,intents", NULL);
+ 	if (prop) {
+ 		val = prop->value;
++		if (required && (!prop->length || prop->length % (2 * sizeof(u32))))
++			return -EINVAL;
+ 		num_groups = prop->length / sizeof(u32) / 2;
+ 	}
+ 
+@@ -1383,13 +1388,20 @@ static int qcom_glink_announce_create(struct rpmsg_device *rpdev)
+ 	while (num_groups--) {
+ 		size = be32_to_cpup(val++);
+ 		num_intents = be32_to_cpup(val++);
++		if (required && (size <= 0 || num_intents <= 0))
++			return -EINVAL;
+ 		while (num_intents--) {
+ 			intent = qcom_glink_alloc_intent(glink, channel, size,
+ 							 true);
+-			if (!intent)
++			if (!intent) {
++				if (required)
++					return -ENOMEM;
+ 				break;
++			}
+ 
+-			qcom_glink_advertise_intent(glink, channel, intent);
++			ret = qcom_glink_advertise_intent(glink, channel, intent);
++			if (required && ret)
++				return ret;
+ 		}
+ 	}
+ 	return 0;
+@@ -1418,8 +1430,9 @@ static void qcom_glink_destroy_ept(struct rpmsg_endpoint *ept)
+ 	channel->ept.cb = NULL;
+ 	spin_unlock_irqrestore(&channel->recv_lock, flags);
+ 
+-	/* Decouple the potential rpdev from the channel */
+-	qcom_glink_remove_rpmsg_device(glink, channel);
++	/* The core can destroy the default endpoint while holding the device lock. */
++	if (channel->rpdev != ept->rpdev)
++		qcom_glink_remove_rpmsg_device(glink, channel);
+ 
+ 	qcom_glink_send_close_req(glink, channel);
+ }
+diff --git a/drivers/rpmsg/rpmsg_core.c b/drivers/rpmsg/rpmsg_core.c
+index 969647450..68d9b2440 100644
+--- a/drivers/rpmsg/rpmsg_core.c
++++ b/drivers/rpmsg/rpmsg_core.c
+@@ -451,6 +451,14 @@ static int rpmsg_uevent(const struct device *dev, struct kobj_uevent_env *env)
+ 					rpdev->id.name);
+ }
+ 
++static int rpmsg_announce_ept(struct rpmsg_device *rpdev)
++{
++	if (!rpdev->ops->announce_create)
++		return 0;
++
++	return rpdev->ops->announce_create(rpdev);
++}
++
+ /*
+  * when an rpmsg driver is probed with a channel, we seamlessly create
+  * it an endpoint, binding its rx callback to a unique local rpmsg
+@@ -472,6 +480,12 @@ static int rpmsg_dev_probe(struct device *dev)
+ 	if (err)
+ 		goto out;
+ 
++	if (rpdrv->prepare_rx) {
++		err = rpdrv->prepare_rx(rpdev);
++		if (err)
++			goto out;
++	}
++
+ 	if (rpdrv->callback) {
+ 		strscpy(chinfo.name, rpdev->id.name, sizeof(chinfo.name));
+ 		chinfo.src = rpdev->src;
+@@ -488,16 +502,25 @@ static int rpmsg_dev_probe(struct device *dev)
+ 		rpdev->src = ept->addr;
+ 
+ 		ept->flow_cb = rpdrv->flowcontrol;
++
++		if (rpdrv->prepare_rx) {
++			err = rpmsg_announce_ept(rpdev);
++			if (err)
++				goto destroy_ept;
++		}
+ 	}
+ 
+ 	err = rpdrv->probe(rpdev);
+ 	if (err) {
+ 		dev_err(dev, "%s: failed: %d\n", __func__, err);
++		if (ept && rpdrv->prepare_rx && rpdev->ops->announce_create &&
++		    rpdev->ops->announce_destroy)
++			rpdev->ops->announce_destroy(rpdev);
+ 		goto destroy_ept;
+ 	}
+ 
+-	if (ept && rpdev->ops->announce_create) {
+-		err = rpdev->ops->announce_create(rpdev);
++	if (ept && !rpdrv->prepare_rx) {
++		err = rpmsg_announce_ept(rpdev);
+ 		if (err) {
+ 			dev_err(dev, "failed to announce creation\n");
+ 			goto remove_rpdev;
+diff --git a/drivers/soc/qcom/apr.c b/drivers/soc/qcom/apr.c
+index 78e72379a..f713397d9 100644
+--- a/drivers/soc/qcom/apr.c
++++ b/drivers/soc/qcom/apr.c
+@@ -36,6 +36,7 @@ struct packet_router {
+ 	struct workqueue_struct *rxwq;
+ 	struct work_struct rx_work;
+ 	struct list_head rx_list;
++	bool rx_stopped;
+ };
+ 
+ struct apr_rx_buf {
+@@ -179,10 +180,14 @@ static int apr_callback(struct rpmsg_device *rpdev, void *buf,
+ 	memcpy(abuf->buf, buf, len);
+ 
+ 	spin_lock_irqsave(&apr->rx_lock, flags);
++	if (apr->rx_stopped) {
++		spin_unlock_irqrestore(&apr->rx_lock, flags);
++		kfree(abuf);
++		return -ESHUTDOWN;
++	}
+ 	list_add_tail(&abuf->node, &apr->rx_list);
+-	spin_unlock_irqrestore(&apr->rx_lock, flags);
+-
+ 	queue_work(apr->rxwq, &apr->rx_work);
++	spin_unlock_irqrestore(&apr->rx_lock, flags);
+ 
+ 	return 0;
+ }
+@@ -317,24 +322,25 @@ static void apr_rxwq(struct work_struct *work)
+ 	struct packet_router *apr = container_of(work, struct packet_router, rx_work);
+ 	struct apr_rx_buf *abuf, *b;
+ 	unsigned long flags;
++	LIST_HEAD(received);
+ 
+-	if (!list_empty(&apr->rx_list)) {
+-		list_for_each_entry_safe(abuf, b, &apr->rx_list, node) {
+-			switch (apr->type) {
+-			case PR_TYPE_APR:
+-				apr_do_rx_callback(apr, abuf);
+-				break;
+-			case PR_TYPE_GPR:
+-				gpr_do_rx_callback(apr, abuf);
+-				break;
+-			default:
+-				break;
+-			}
+-			spin_lock_irqsave(&apr->rx_lock, flags);
+-			list_del(&abuf->node);
+-			spin_unlock_irqrestore(&apr->rx_lock, flags);
+-			kfree(abuf);
++	spin_lock_irqsave(&apr->rx_lock, flags);
++	list_splice_init(&apr->rx_list, &received);
++	spin_unlock_irqrestore(&apr->rx_lock, flags);
++
++	list_for_each_entry_safe(abuf, b, &received, node) {
++		switch (apr->type) {
++		case PR_TYPE_APR:
++			apr_do_rx_callback(apr, abuf);
++			break;
++		case PR_TYPE_GPR:
++			gpr_do_rx_callback(apr, abuf);
++			break;
++		default:
++			break;
+ 		}
++		list_del(&abuf->node);
++		kfree(abuf);
+ 	}
+ }
+ 
+@@ -588,7 +594,22 @@ static void apr_pd_status(int state, char *svc_path, void *priv)
+ 	}
+ }
+ 
+-static int apr_probe(struct rpmsg_device *rpdev)
++static void apr_stop_rx(struct packet_router *apr)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&apr->rx_lock, flags);
++	apr->rx_stopped = true;
++	spin_unlock_irqrestore(&apr->rx_lock, flags);
++	flush_workqueue(apr->rxwq);
++}
++
++static void apr_destroy_rxwq(void *data)
++{
++	destroy_workqueue(data);
++}
++
++static int apr_prepare_rx(struct rpmsg_device *rpdev)
+ {
+ 	struct device *dev = &rpdev->dev;
+ 	struct packet_router *apr;
+@@ -614,8 +635,6 @@ static int apr_probe(struct rpmsg_device *rpdev)
+ 		return ret;
+ 	}
+ 
+-	dev_set_drvdata(dev, apr);
+-	apr->ch = rpdev->ept;
+ 	apr->dev = dev;
+ 	apr->rxwq = create_singlethread_workqueue("qcom_apr_rx");
+ 	if (!apr->rxwq) {
+@@ -624,18 +643,26 @@ static int apr_probe(struct rpmsg_device *rpdev)
+ 	}
+ 	INIT_WORK(&apr->rx_work, apr_rxwq);
+ 
+-	apr->pdr = pdr_handle_alloc(apr_pd_status, apr);
+-	if (IS_ERR(apr->pdr)) {
+-		dev_err(dev, "Failed to init PDR handle\n");
+-		ret = PTR_ERR(apr->pdr);
+-		goto destroy_wq;
+-	}
+-
+ 	INIT_LIST_HEAD(&apr->rx_list);
+ 	spin_lock_init(&apr->rx_lock);
+ 	spin_lock_init(&apr->svcs_lock);
+ 	idr_init(&apr->svcs_idr);
+ 
++	dev_set_drvdata(dev, apr);
++	return devm_add_action_or_reset(dev, apr_destroy_rxwq, apr->rxwq);
++}
++
++static int apr_probe(struct rpmsg_device *rpdev)
++{
++	struct device *dev = &rpdev->dev;
++	struct packet_router *apr = dev_get_drvdata(dev);
++	int ret;
++
++	apr->ch = rpdev->ept;
++	apr->pdr = pdr_handle_alloc(apr_pd_status, apr);
++	if (IS_ERR(apr->pdr))
++		return dev_err_probe(dev, PTR_ERR(apr->pdr), "Failed to init PDR handle\n");
++
+ 	ret = of_apr_add_pd_lookups(dev);
+ 	if (ret)
+ 		goto handle_release;
+@@ -646,8 +673,8 @@ static int apr_probe(struct rpmsg_device *rpdev)
+ 
+ handle_release:
+ 	pdr_handle_release(apr->pdr);
+-destroy_wq:
+-	destroy_workqueue(apr->rxwq);
++	apr_stop_rx(apr);
++	device_for_each_child(dev, NULL, apr_remove_device);
+ 	return ret;
+ }
+ 
+@@ -656,8 +683,8 @@ static void apr_remove(struct rpmsg_device *rpdev)
+ 	struct packet_router *apr = dev_get_drvdata(&rpdev->dev);
+ 
+ 	pdr_handle_release(apr->pdr);
++	apr_stop_rx(apr);
+ 	device_for_each_child(&rpdev->dev, NULL, apr_remove_device);
+-	destroy_workqueue(apr->rxwq);
+ }
+ 
+ /*
+@@ -698,6 +725,7 @@ static const struct of_device_id pkt_router_of_match[] = {
+ MODULE_DEVICE_TABLE(of, pkt_router_of_match);
+ 
+ static struct rpmsg_driver packet_router_driver = {
++	.prepare_rx = apr_prepare_rx,
+ 	.probe = apr_probe,
+ 	.remove = apr_remove,
+ 	.callback = apr_callback,
+diff --git a/include/linux/rpmsg.h b/include/linux/rpmsg.h
+index fb7ab9165..c1d4c65e1 100644
+--- a/include/linux/rpmsg.h
++++ b/include/linux/rpmsg.h
+@@ -110,6 +110,10 @@ struct rpmsg_endpoint {
+  * @remove: invoked when the rpmsg channel is removed
+  * @callback: invoked when an inbound message is received on the channel
+  * @flowcontrol: invoked when remote side flow control request is received
++ * @prepare_rx: optional initialization before the default endpoint can receive.
++ *	With this hook, the transport announces the endpoint before @probe.
++ *	Receive resources must remain valid until endpoint destruction, including
++ *	on probe failure. Managed resources can be used for this purpose.
+  */
+ struct rpmsg_driver {
+ 	struct device_driver drv;
+@@ -118,6 +122,7 @@ struct rpmsg_driver {
+ 	void (*remove)(struct rpmsg_device *dev);
+ 	int (*callback)(struct rpmsg_device *, void *, int, void *, u32);
+ 	int (*flowcontrol)(struct rpmsg_device *, void *, bool);
++	int (*prepare_rx)(struct rpmsg_device *dev);
+ };
+ 
+ static inline u16 rpmsg16_to_cpu(struct rpmsg_device *rpdev, __rpmsg16 val)

@@ -172,6 +172,22 @@ if [ -d "$REPO_DIR/rootfs-overlay/usr/share/alsa/ucm2/Qualcomm/sm8250" ]; then
         "$ROOTFS/usr/share/alsa/ucm2/conf.d/sm8250/OnePlus 7T.conf"
 fi
 
+# Pin PipeWire/WirePlumber QDSP6 format to S16LE 48 kHz (S24_LE on q6asm-dai outputs silence)
+if [ -f "$REPO_DIR/rootfs-overlay/etc/wireplumber/wireplumber.conf.d/51-qcom-hotdogb.conf" ]; then
+    mkdir -p "$ROOTFS/etc/wireplumber/wireplumber.conf.d"
+    install -m 644 "$REPO_DIR/rootfs-overlay/etc/wireplumber/wireplumber.conf.d/51-qcom-hotdogb.conf" \
+        "$ROOTFS/etc/wireplumber/wireplumber.conf.d/51-qcom-hotdogb.conf"
+fi
+
+# Pin deterministic Wi-Fi MAC and disable Wi-Fi power_save (prevents IP drift and 24/7 VPS disassoc)
+mkdir -p "$ROOTFS/etc/NetworkManager/conf.d"
+cat > "$ROOTFS/etc/NetworkManager/conf.d/30-hotdogb-wifi.conf" <<'EOF'
+[connection-hotdogb-wifi]
+match-device=type:wifi
+wifi.cloned-mac-address=stable
+wifi.powersave=2
+EOF
+
 echo "=== [6/8] Configuring hostname, locale, user ($DEV_USER), SSH, Wi-Fi, Bluetooth, and modprobe ==="
 echo "hotdogb-vps" > "$ROOTFS/etc/hostname"
 cat > "$ROOTFS/etc/hosts" <<'EOF'
@@ -295,6 +311,7 @@ cat > "$ROOTFS/etc/modprobe.d/hotdogb.conf" <<'EOF'
 softdep qcom_q6v5_pas pre: qrtr qrtr_smd qcom_pd_mapper
 blacklist qcom_q6v5_mss
 blacklist ath10k_snoc
+blacklist typec_displayport
 EOF
 cat > "$ROOTFS/etc/modules-load.d/hotdogb.conf" <<'EOF'
 qrtr
@@ -305,7 +322,6 @@ dispcc-sm8250
 qcom_refgen_regulator
 panel-samsung-sofef03f
 msm
-typec_displayport
 hci_uart
 btqca
 bluetooth
@@ -553,7 +569,7 @@ chroot "$ROOTFS" chown -R "$DEV_USER:$DEV_USER" "/home/$DEV_USER/.config"
 cat > "$ROOTFS/usr/local/bin/hotdogb-dp-session.sh" <<'EOF'
 #!/bin/sh
 # OnePlus 7T (hotdogb) On-Demand External DP/HDMI Desktop Controller (systemd edition)
-# Standalone: 0 desktop processes, 0 MB Plasma RAM, DPU perf_mode=0, OLED dashboard on VT1.
+# Standalone: 0 desktop processes, 0 MB Plasma RAM, OLED dashboard on VT1.
 # Docked:     Starts hotdogb-dp-session.service (GPU-accelerated KDE Plasma 6 Wayland on Adreno 640).
 # Unplugged:  Stops hotdogb-dp-session.service (100% RAM freed via systemd cgroup v2) & restores OLED!
 set -u
@@ -590,16 +606,6 @@ dp_is_connected() {
     return 1
 }
 
-dpu_set_perf_mode() {
-    mode="$1"
-    if [ ! -d /sys/kernel/debug/dri ]; then
-        mount -t debugfs none /sys/kernel/debug 2>/dev/null || true
-    fi
-    for pm in /sys/kernel/debug/dri/*/debug/core_perf/perf_mode; do
-        [ -w "$pm" ] && echo "$mode" > "$pm" 2>/dev/null || true
-    done
-}
-
 find_oled_bl() {
     for b in /sys/class/backlight/*/brightness; do
         [ -w "$b" ] && { echo "$b"; return 0; }
@@ -607,14 +613,33 @@ find_oled_bl() {
     return 1
 }
 
+stop_user_plasma() {
+    timeout 3 runuser -u onevps -- env \
+        XDG_RUNTIME_DIR=/run/user/1000 \
+        DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus \
+        systemctl --user stop --no-block \
+        graphical-session.target plasma-workspace.target plasma-workspace-wayland.target \
+        plasma-core.target plasma-kwin_wayland.service plasma-plasmashell.service 2>/dev/null || true
+    for _i in 1 2 3 4; do
+        pgrep -u onevps -x kwin_wayland >/dev/null 2>&1 || break
+        sleep 0.5
+    done
+    pkill -9 -u onevps -x kwin_wayland 2>/dev/null || true
+    pkill -9 -u onevps -x kwin_wayland_wrapper 2>/dev/null || true
+    pkill -9 -u onevps -x plasmashell 2>/dev/null || true
+    sleep 0.5
+    timeout 3 runuser -u onevps -- env \
+        XDG_RUNTIME_DIR=/run/user/1000 \
+        DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus \
+        systemctl --user reset-failed 2>/dev/null || true
+}
+
 pre_dock() {
     log "Preparing dock (DP_SESSION=$DP_SESSION, OLED=$DP_OLED_MODE)..."
+    if pgrep -u onevps -x kwin_wayland >/dev/null 2>&1; then stop_user_plasma; fi
     systemctl stop --no-block hotdogb-stats-screen.service 2>/dev/null || true
-    dpu_set_perf_mode 1
-    # Power off fbdev/DP-1 (leave blanked!) after raising perf_mode=1 so KWin always does a fresh CRTC enable at 460 MHz (0 underruns)
-    if [ -w /sys/class/graphics/fb0/blank ]; then
-        echo 1 > /sys/class/graphics/fb0/blank 2>/dev/null || true
-        sleep 0.4
+    if [ -w /sys/class/vtconsole/vtcon1/bind ]; then
+        echo 0 > /sys/class/vtconsole/vtcon1/bind 2>/dev/null || true
     fi
     if [ "$DP_OLED_MODE" = "blank" ]; then
         bl=$(find_oled_bl || true)
@@ -628,8 +653,8 @@ pre_dock() {
 }
 
 post_undock() {
+    stop_user_plasma
     log "Restoring standalone OLED VPS after undock..."
-    dpu_set_perf_mode 0
     # Guarantee VT7 is unlocked back to VT_AUTO + KD_TEXT before switching to VT1
     python3 -c 'import fcntl,os,struct
 try:
@@ -639,24 +664,26 @@ try:
  os.close(fd)
 except Exception: pass' 2>/dev/null || true
     timeout 2 chvt 1 2>/dev/null || true
-    # Force DRM fbcon unblank cycle so DSI-1 CRTC/DPMS comes back ON even after being disabled by KWin!
+    saved="200"
+    [ -r "$OLED_BL_SAVE" ] && read -r saved < "$OLED_BL_SAVE" 2>/dev/null || true
+    if [ -z "$saved" ] || [ "$saved" -lt 40 ] 2>/dev/null; then saved="160"; fi
+    rm -f "$OLED_BL_SAVE"
+    if [ -w /sys/class/vtconsole/vtcon1/bind ]; then
+        echo 1 > /sys/class/vtconsole/vtcon1/bind 2>/dev/null || true
+    fi
     if [ -w /sys/class/graphics/fb0/blank ]; then
         echo 1 > /sys/class/graphics/fb0/blank 2>/dev/null || true
-        sleep 0.1
+        sleep 0.2
         echo 0 > /sys/class/graphics/fb0/blank 2>/dev/null || true
     fi
     bl=$(find_oled_bl || true)
     if [ -n "$bl" ]; then
-        saved="200"
-        [ -r "$OLED_BL_SAVE" ] && read -r saved < "$OLED_BL_SAVE" 2>/dev/null || true
-        if [ -z "$saved" ] || [ "$saved" -lt 40 ] 2>/dev/null; then saved="160"; fi
         echo "$saved" > "$bl" 2>/dev/null || true
-        rm -f "$OLED_BL_SAVE"
     fi
     /usr/local/bin/hotdogb-dash wake 0 >/dev/null 2>&1 || true
     systemctl reset-failed hotdogb-stats-screen.service 2>/dev/null || true
     systemctl start --no-block hotdogb-stats-screen.service 2>/dev/null || true
-    log "Restored standalone OLED dashboard on VT1 (perf_mode=0)"
+    log "Restored standalone OLED dashboard on VT1"
 }
 
 case "${1:-sync}" in
@@ -930,17 +957,17 @@ ExecStartPre=+/usr/local/bin/hotdogb-dp-session.sh pre-dock
 ExecStart=/usr/bin/startplasma-wayland
 ExecStopPost=+/bin/sh -c 'trap "" HUP; /usr/local/bin/hotdogb-dp-session.sh post-undock </dev/null >/dev/null 2>&1'
 KillMode=control-group
-TimeoutStopSec=6
+TimeoutStopSec=15
 EOF
 
 cat > "$UNIT_DIR/hotdogb-dp-boot.service" <<'EOF'
 [Unit]
-Description=Sync external DisplayPort KDE Plasma session if connected at boot
+Description=Load USB-C DisplayPort alt-mode after msm/DSI-1 init and sync KDE Plasma session
 After=multi-user.target hotdogb-stats-screen.service
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/bin/hotdogb-dp-session.sh sync
+ExecStart=/bin/sh -c 'for i in $(seq 1 20); do [ -e /sys/class/drm/card0-DSI-1/status ] && break; sleep 0.25; done; sleep 1; modprobe typec_displayport 2>/dev/null || true; for i in $(seq 1 12); do grep -qx connected /sys/class/drm/card*-DP-*/status 2>/dev/null && break; sleep 0.5; done; /usr/local/bin/hotdogb-dp-session.sh sync'
 
 [Install]
 WantedBy=multi-user.target

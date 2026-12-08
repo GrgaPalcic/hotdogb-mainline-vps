@@ -1,0 +1,114 @@
+From: Ivana <ivana.djajic99@gmail.com>
+Subject: [PATCH] drm/msm/dpu: program DPU 5.x/6.x PP DSC controls via DSC index
+
+On DPU 5.x/6.x hardware (such as SM8150), programmable DSC output routing
+allows pairing a DSC block with a differently indexed PingPong block
+(for example PP2/PP3 feeding DSC0/DSC1 during a DP-to-DSI handoff),
+while the PP_DSC_MODE and PP_DCE_DATA_OUT_SWAP control registers for
+each DSC engine still live in the PingPong register bank matching the
+DSC hardware index (PP0/PP1 for DSC0/DSC1).
+
+Currently dpu_encoder_dsc_pipe_cfg() and dpu_encoder_dsc_pipe_clr() call
+setup_dsc(), enable_dsc(), and disable_dsc() on the display's assigned
+hw_pp. When hw_pp->idx != hw_dsc->idx (e.g. PP2/PP3 with DSC0/DSC1),
+Linux writes PP_DSC_MODE and PP_DCE_DATA_OUT_SWAP to the wrong PingPong
+bank (PP2/PP3 instead of PP0/PP1), leaving DSC0/DSC1 disabled and
+stalling the command-mode pipeline on the very first frame with a
+kickoff/frame-done timeout.
+
+Record the DSC engine's fixed control PingPong bank (ctl_pp) during
+dpu_rm_init() on DPU 5.x/6.x and use it for setup_dsc(), enable_dsc(),
+and disable_dsc() while continuing to bind DSC output to the display's
+assigned hw_pp.
+
+Signed-off-by: Ivana <ivana.djajic99@gmail.com>
+---
+ drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c | 12 ++++++++----
+ drivers/gpu/drm/msm/disp/dpu1/dpu_hw_dsc.h  |  2 ++
+ drivers/gpu/drm/msm/disp/dpu1/dpu_rm.c      | 11 +++++++++++
+ 3 files changed, 21 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_dsc.h b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_dsc.h
+index 000000000000..111111111111 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_dsc.h
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_hw_dsc.h
+@@ -61,6 +61,8 @@ struct dpu_hw_dsc {
+ 	/* dsc */
+ 	enum dpu_dsc idx;
+ 	const struct dpu_dsc_cfg *caps;
++	/* PP register bank containing this DSC's mode and output-swap controls. */
++	struct dpu_hw_pingpong *ctl_pp;
+ 
+ 	/* ops */
+ 	struct dpu_hw_dsc_ops ops;
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_rm.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_rm.c
+index 000000000000..111111111111 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_rm.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_rm.c
+@@ -178,6 +178,17 @@ int dpu_rm_init(struct drm_device *dev,
+ 			DPU_ERROR("failed dsc object creation: err %d\n", rc);
+ 			goto fail;
+ 		}
++		if (cat->mdss_ver->core_major_ver >= 5 &&
++		    cat->mdss_ver->core_major_ver < 7) {
++			struct dpu_hw_blk *pp = rm->pingpong_blks[dsc->id - DSC_0];
++
++			if (!pp) {
++				DPU_ERROR("missing PP control bank for %s\n", dsc->name);
++				rc = -EINVAL;
++				goto fail;
++			}
++			hw->ctl_pp = to_dpu_hw_pingpong(pp);
++		}
+ 		rm->dsc_blks[dsc->id - DSC_0] = &hw->base;
+ 	}
+ 
+diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+index 000000000000..111111111111 100644
+--- a/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
++++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c
+@@ -1998,20 +1998,22 @@ static void dpu_encoder_dsc_pipe_cfg(struct dpu_hw_ctl *ctl,
+ 				     u32 common_mode,
+ 				     u32 initial_lines)
+ {
++	struct dpu_hw_pingpong *dsc_pp = hw_dsc->ctl_pp ?: hw_pp;
++
+ 	if (hw_dsc->ops.dsc_config)
+ 		hw_dsc->ops.dsc_config(hw_dsc, dsc, common_mode, initial_lines);
+ 
+ 	if (hw_dsc->ops.dsc_config_thresh)
+ 		hw_dsc->ops.dsc_config_thresh(hw_dsc, dsc);
+ 
+-	if (hw_pp->ops.setup_dsc)
+-		hw_pp->ops.setup_dsc(hw_pp);
++	if (dsc_pp->ops.setup_dsc)
++		dsc_pp->ops.setup_dsc(dsc_pp);
+ 
+ 	if (hw_dsc->ops.dsc_bind_pingpong_blk)
+ 		hw_dsc->ops.dsc_bind_pingpong_blk(hw_dsc, hw_pp->idx);
+ 
+-	if (hw_pp->ops.enable_dsc)
+-		hw_pp->ops.enable_dsc(hw_pp);
++	if (dsc_pp->ops.enable_dsc)
++		dsc_pp->ops.enable_dsc(dsc_pp);
+ 
+ 	if (ctl->ops.update_pending_flush_dsc)
+ 		ctl->ops.update_pending_flush_dsc(ctl, hw_dsc->idx);
+@@ -2225,11 +2227,13 @@ static void dpu_encoder_dsc_pipe_clr(struct dpu_hw_ctl *ctl,
+ 				     struct dpu_hw_dsc *hw_dsc,
+ 				     struct dpu_hw_pingpong *hw_pp)
+ {
++	struct dpu_hw_pingpong *dsc_pp = hw_dsc->ctl_pp ?: hw_pp;
++
+ 	if (hw_dsc->ops.dsc_disable)
+ 		hw_dsc->ops.dsc_disable(hw_dsc);
+ 
+-	if (hw_pp->ops.disable_dsc)
+-		hw_pp->ops.disable_dsc(hw_pp);
++	if (dsc_pp->ops.disable_dsc)
++		dsc_pp->ops.disable_dsc(dsc_pp);
+ 
+ 	if (hw_dsc->ops.dsc_bind_pingpong_blk)
+ 		hw_dsc->ops.dsc_bind_pingpong_blk(hw_dsc, PINGPONG_NONE);
+-- 
+2.47.0

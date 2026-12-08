@@ -1,0 +1,56 @@
+From: Ivana <ivana.djajic99@gmail.com>
+Subject: [PATCH] arm64: dts: qcom: sm8150: add audio protection-domain to APR services
+
+The SM8150 ADSP runs audio services inside the msm/adsp/audio_pd
+protection domain (mapped to avs/audio instance 74 in qcom_pd_mapper
+and adspua.jsn), matching sdm845, sm8250, and newer Qualcomm SoCs.
+
+Without qcom,protection-domain on the APR child nodes (q6core, q6afe,
+q6asm, q6adm), apr_probe() registers all four audio services
+synchronously when apr_audio_svc opens instead of waiting for PDR UP
+notification of msm/adsp/audio_pd, and audio services do not properly
+track audio PD restarts.
+
+Add qcom,protection-domain = "avs/audio", "msm/adsp/audio_pd" to all
+four SM8150 APR child nodes.
+
+Signed-off-by: Ivana <ivana.djajic99@gmail.com>
+---
+diff --git a/arch/arm64/boot/dts/qcom/sm8150.dtsi b/arch/arm64/boot/dts/qcom/sm8150.dtsi
+index 079e2f0a6..173392849 100644
+--- a/arch/arm64/boot/dts/qcom/sm8150.dtsi
++++ b/arch/arm64/boot/dts/qcom/sm8150.dtsi
+@@ -4452,11 +4452,15 @@ apr {
+ 					apr-service@3 {
+ 						reg = <APR_SVC_ADSP_CORE>;
+ 						compatible = "qcom,q6core";
++						qcom,protection-domain = "avs/audio",
++									 "msm/adsp/audio_pd";
+ 					};
+ 
+ 					q6afe: apr-service@4 {
+ 						compatible = "qcom,q6afe";
+ 						reg = <APR_SVC_AFE>;
++						qcom,protection-domain = "avs/audio",
++									 "msm/adsp/audio_pd";
+ 						q6afedai: dais {
+ 							compatible = "qcom,q6afe-dais";
+ 							#address-cells = <1>;
+@@ -4473,6 +4477,8 @@ q6afecc: cc {
+ 					q6asm: apr-service@7 {
+ 						compatible = "qcom,q6asm";
+ 						reg = <APR_SVC_ASM>;
++						qcom,protection-domain = "avs/audio",
++									 "msm/adsp/audio_pd";
+ 						q6asmdai: dais {
+ 							compatible = "qcom,q6asm-dais";
+ 							#address-cells = <1>;
+@@ -4485,6 +4491,8 @@ q6asmdai: dais {
+ 					q6adm: apr-service@8 {
+ 						compatible = "qcom,q6adm";
+ 						reg = <APR_SVC_ADM>;
++						qcom,protection-domain = "avs/audio",
++									 "msm/adsp/audio_pd";
+ 						q6routing: routing {
+ 							compatible = "qcom,q6adm-routing";
+ 							#sound-dai-cells = <0>;
