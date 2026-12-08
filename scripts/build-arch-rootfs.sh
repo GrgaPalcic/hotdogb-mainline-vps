@@ -18,6 +18,8 @@ ARCH_TAR="${ARCH_TAR:-$WORK/ArchLinuxARM-aarch64-latest.tar.gz}"
 RELEASE_OUT="${RELEASE_OUT:-$REPO_DIR/out}"
 DEV_USER="${DEV_USER:-onevps}"
 DEV_PASS="${DEV_PASS:-onevps}"
+ENABLE_NODECTL="${ENABLE_NODECTL:-1}" # 1 = Qt6 OLED touch UI (nodectl-ui), 0 = classic tmux OLED console
+NODECTL_BIN="${NODECTL_BIN:-}"        # Optional prebuilt aarch64 nodectl binary path
 IMG_SIZE_MB="${IMG_SIZE_MB:-6144}"  # 6 GiB image -> auto-expands to 95.7 GiB on first boot!
 
 if [ "$(id -u)" -ne 0 ]; then
@@ -417,8 +419,11 @@ if [ ! -d "$G" ]; then
     ln -sf "$G/functions/ncm.usb0" "$G/configs/c.1/"
     ln -sf "$G/functions/acm.GS0" "$G/configs/c.1/"
 fi
-# Skip binding peripheral UDC if USB-C is in Host mode (e.g. DisplayPort monitor / USB hub attached at boot)
+# Unbind peripheral UDC if USB-C is in Host mode (e.g. DisplayPort monitor / USB hub attached)
 if grep -q '\[host\]' /sys/class/typec/port0/data_role 2>/dev/null; then
+    if [ -n "$(cat "$G/UDC" 2>/dev/null)" ]; then
+        echo "" > "$G/UDC" 2>/dev/null || true
+    fi
     ip link set lo up 2>/dev/null || true
     exit 0
 fi
@@ -436,6 +441,7 @@ ip link set lo up 2>/dev/null || true
 if ip link show usb0 >/dev/null 2>&1; then
     ip addr replace 172.16.42.1/24 dev usb0 2>/dev/null || true
     ip link set usb0 up 2>/dev/null || true
+    systemctl start --no-block dnsmasq.service 2>/dev/null || true
 fi
 EOF
 chmod 755 "$ROOTFS/usr/local/bin/hotdogb-usb-gadget.sh"
@@ -637,6 +643,14 @@ stop_user_plasma() {
 pre_dock() {
     log "Preparing dock (DP_SESSION=$DP_SESSION, OLED=$DP_OLED_MODE)..."
     if pgrep -u onevps -x kwin_wayland >/dev/null 2>&1; then stop_user_plasma; fi
+    # Stop whichever OLED UI owns /dev/dri/card0 or VT1 before KWin takes DRM master
+    if systemctl is-active --quiet nodectl-ui.service 2>/dev/null; then
+        systemctl stop nodectl-ui.service 2>/dev/null || true
+        for _i in 1 2 3 4 5 6; do
+            pgrep -x nodectl >/dev/null 2>&1 || break
+            sleep 0.25
+        done
+    fi
     systemctl stop --no-block hotdogb-stats-screen.service 2>/dev/null || true
     if [ -w /sys/class/vtconsole/vtcon1/bind ]; then
         echo 0 > /sys/class/vtconsole/vtcon1/bind 2>/dev/null || true
@@ -680,10 +694,16 @@ except Exception: pass' 2>/dev/null || true
     if [ -n "$bl" ]; then
         echo "$saved" > "$bl" 2>/dev/null || true
     fi
-    /usr/local/bin/hotdogb-dash wake 0 >/dev/null 2>&1 || true
-    systemctl reset-failed hotdogb-stats-screen.service 2>/dev/null || true
-    systemctl start --no-block hotdogb-stats-screen.service 2>/dev/null || true
-    log "Restored standalone OLED dashboard on VT1"
+    if systemctl is-enabled --quiet nodectl-ui.service 2>/dev/null; then
+        systemctl reset-failed nodectl-ui.service 2>/dev/null || true
+        systemctl start --no-block nodectl-ui.service 2>/dev/null || true
+        log "Restored NodeCtl OLED touch UI on VT1"
+    else
+        /usr/local/bin/hotdogb-dash wake 0 >/dev/null 2>&1 || true
+        systemctl reset-failed hotdogb-stats-screen.service 2>/dev/null || true
+        systemctl start --no-block hotdogb-stats-screen.service 2>/dev/null || true
+        log "Restored standalone OLED dashboard on VT1"
+    fi
 }
 
 case "${1:-sync}" in
@@ -726,6 +746,9 @@ chmod 755 "$ROOTFS/usr/local/bin/hotdogb-dp-session.sh"
 # udev rules: automatic DP/HDMI hotplug launch & ignore phone touchscreen in libinput/KWin
 # (hotdogb-touch-ctrl.py reads raw /dev/input/event2 directly, so OLED tap wake stays 100% working!)
 mkdir -p "$ROOTFS/etc/udev/rules.d"
+cat > "$ROOTFS/etc/udev/rules.d/97-hotdogb-usb-role.rules" <<'EOF'
+ACTION=="change", SUBSYSTEM=="typec", KERNEL=="port0", RUN+="/usr/local/bin/hotdogb-usb-gadget.sh"
+EOF
 cat > "$ROOTFS/etc/udev/rules.d/98-hotdogb-touchscreen.rules" <<'EOF'
 SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="Synaptics S3706A", ENV{LIBINPUT_IGNORE_DEVICE}="1"
 EOF
@@ -963,7 +986,7 @@ EOF
 cat > "$UNIT_DIR/hotdogb-dp-boot.service" <<'EOF'
 [Unit]
 Description=Load USB-C DisplayPort alt-mode after msm/DSI-1 init and sync KDE Plasma session
-After=multi-user.target hotdogb-stats-screen.service
+After=multi-user.target hotdogb-stats-screen.service nodectl-ui.service
 
 [Service]
 Type=oneshot
@@ -977,8 +1000,28 @@ EOF
 mkdir -p "$ROOTFS/var/lib/systemd/linger"
 touch "$ROOTFS/var/lib/systemd/linger/$DEV_USER"
 
-# Enable all core VPS services & mask getty@tty1 so OLED dashboard owns tty1 cleanly
-chroot "$ROOTFS" /bin/bash -Eeuo pipefail -c '
+# Optional NodeCtl Qt6/QML OLED Touch UI (ENABLE_NODECTL=1) vs classic tmux OLED console (ENABLE_NODECTL=0)
+if [ "$ENABLE_NODECTL" = "1" ]; then
+    echo "=== Installing NodeCtl Qt6 OLED Touch UI (ENABLE_NODECTL=1) ==="
+    mkdir -p "$ROOTFS/etc/nodectl"
+    install -m 644 "$REPO_DIR/rootfs-overlay/etc/nodectl/kms.json" "$ROOTFS/etc/nodectl/kms.json"
+    install -m 755 "$REPO_DIR/rootfs-overlay/usr/local/bin/nodectl-launch.sh" "$ROOTFS/usr/local/bin/nodectl-launch.sh"
+    install -m 644 "$REPO_DIR/rootfs-overlay/etc/systemd/system/nodectl-ui.service" "$UNIT_DIR/nodectl-ui.service"
+    if [ -n "$NODECTL_BIN" ] && [ -x "$NODECTL_BIN" ]; then
+        install -m 755 "$NODECTL_BIN" "$ROOTFS/usr/local/bin/nodectl"
+    elif [ -d "$REPO_DIR/nodectl" ]; then
+        cp -a "$REPO_DIR/nodectl" "$ROOTFS/tmp/nodectl-src"
+        chroot "$ROOTFS" /bin/bash -Eeuo pipefail -c '
+            cmake -S /tmp/nodectl-src -B /tmp/nodectl-build -G Ninja -DCMAKE_BUILD_TYPE=Release
+            cmake --build /tmp/nodectl-build --parallel
+            install -m 755 /tmp/nodectl-build/nodectl /usr/local/bin/nodectl
+            rm -rf /tmp/nodectl-src /tmp/nodectl-build
+        '
+    fi
+fi
+
+# Enable all core VPS services & mask getty@tty1 so OLED UI owns tty1 cleanly
+chroot "$ROOTFS" /bin/bash -Eeuo pipefail -c "
 systemctl mask getty@tty1.service
 systemctl disable systemd-networkd.service systemd-networkd.socket systemd-networkd-wait-online.service 2>/dev/null || true
 systemctl enable \
@@ -997,12 +1040,15 @@ systemctl enable \
     hotdogb-qbootctl.service \
     hotdogb-charge-guard.service \
     hotdogb-thermal-cap.service \
-    hotdogb-touch-ctrl.service \
-    hotdogb-stats-screen.service \
     hotdogb-dp-boot.service \
     docker.service \
     nftables.service
-'
+if [ '$ENABLE_NODECTL' = '1' ] && [ -x /usr/local/bin/nodectl ]; then
+    systemctl enable nodectl-ui.service
+else
+    systemctl enable hotdogb-touch-ctrl.service hotdogb-stats-screen.service
+fi
+"
 
 # Clean pacman cache & QEMU binary before imaging; re-enable CheckSpace for live phone
 sed -i 's/^#CheckSpace/CheckSpace/' "$ROOTFS/etc/pacman.conf"

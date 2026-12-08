@@ -65,26 +65,32 @@ apply_charging() {
 
     # Reconcile against live SMB5 hardware every poll (handles USB unplug/replug resets!)
     # qcom_smbx.c exposes writable `status` (USBIN_SUSPEND) and `current_max` (not input_current_limit).
+    cur_on="0"
+    [ -r "$CHARGER/online" ] && read -r cur_on < "$CHARGER/online" 2>/dev/null || true
+
     hw_drift=0
-    if [ -r "$CHARGER/status" ]; then
-        read -r cur_st < "$CHARGER/status" 2>/dev/null || cur_st=""
-        if [ "$want" = "0" ] && [ "$cur_st" = "Charging" ]; then
-            hw_drift=1
-        elif [ "$want" = "1" ] && [ "$cur_st" != "Charging" ]; then
-            read -r cur_on < "$CHARGER/online" 2>/dev/null || cur_on="0"
-            [ "$cur_on" = "1" ] && hw_drift=1
+    if [ "$cur_on" = "1" ]; then
+        if [ -r "$CHARGER/status" ]; then
+            read -r cur_st < "$CHARGER/status" 2>/dev/null || cur_st=""
+            if [ "$want" = "0" ] && [ "$cur_st" = "Charging" ]; then
+                hw_drift=1
+            elif [ "$want" = "1" ] && [ "$cur_st" != "Charging" ]; then
+                hw_drift=1
+            fi
         fi
-    fi
-    if [ "$hw_drift" -eq 0 ] && [ "$want" = "1" ] && [ -r "$CHARGER/current_max" ]; then
-        read -r cur_cm < "$CHARGER/current_max" 2>/dev/null || cur_cm=""
-        if is_int "$cur_cm" && [ "$cur_cm" != "$target_ua" ]; then
-            hw_drift=1
+        # Allow SMB5 AICL to ramp current_max below CHARGE_CURRENT_UA without triggering false drift;
+        # only reconcile if stuck at/below PAUSE_CURRENT_UA or above the configured ceiling.
+        if [ "$hw_drift" -eq 0 ] && [ "$want" = "1" ] && [ -r "$CHARGER/current_max" ]; then
+            read -r cur_cm < "$CHARGER/current_max" 2>/dev/null || cur_cm=""
+            if is_int "$cur_cm" && { [ "$cur_cm" -le "$PAUSE_CURRENT_UA" ] || [ "$cur_cm" -gt "$target_ua" ]; }; then
+                hw_drift=1
+            fi
         fi
-    fi
-    if [ "$hw_drift" -eq 0 ] && [ -r "$CHARGER/input_current_limit" ]; then
-        read -r cur_icl < "$CHARGER/input_current_limit" 2>/dev/null || cur_icl=""
-        if is_int "$cur_icl" && [ "$cur_icl" != "$target_ua" ]; then
-            hw_drift=1
+        if [ "$hw_drift" -eq 0 ] && [ -r "$CHARGER/input_current_limit" ]; then
+            read -r cur_icl < "$CHARGER/input_current_limit" 2>/dev/null || cur_icl=""
+            if is_int "$cur_icl" && [ "$cur_icl" != "$target_ua" ]; then
+                hw_drift=1
+            fi
         fi
     fi
 

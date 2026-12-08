@@ -296,3 +296,15 @@ Completed full bare-metal hardware video **encoding AND decoding** on SM8150 Iri
   - Found `wld0` (`ath10k_snoc`) defaulted to `power_save: on` (973 ms ping spikes + `DISASSOC_DUE_TO_INACTIVITY`) and random MAC per boot (DHCP IP drift). Added `/etc/NetworkManager/conf.d/30-hotdogb-wifi.conf` (`wifi.cloned-mac-address=stable`, `wifi.powersave=2`) on-device and in `scripts/build-arch-rootfs.sh`; verified persistent `192.168.1.153` and `Power save: off` across reboots.
 - **Final `v2.0.2` Slot Sync:** `Image` = `25,112,584` B (`3.0 MB` headroom under ABL `28,114,944` B limit), `boot_a == boot_b` AVB-verified SHA-256 `cd0addb3068e632cb247caa9b5f9183b35975c31bbc5fae3cd03375953c98544`, both slots `Successful=1`.
 
+### Release `v2.1.0`: Live `NodeCtl` Qt 6 / QML OLED Touch UI + Dual With/Without NodeCtl Release Bundles & Power/USB Fixes (2026-12-08)
+- **Live `NodeCtl` Bring-Up on 90 Hz OLED (`nodectl-ui.service`):**
+  - Launched `/usr/local/bin/nodectl` (`2.7 MB` native ARM64 Qt 6.12 / QML binary) on `/dev/tty1` via Adreno 640 EGLFS KMS (`/dev/dri/card0`, `/etc/nodectl/kms.json`) + raw Synaptics S3706A touch (`/dev/input/event4`), auto-rotated `+90°` into `2400x1080` landscape with zero GPU faults and verified live on-device.
+  - Added `hotdogb-touch-ctrl.service` to `Conflicts=` in `nodectl-ui.service`, wired synchronous `nodectl-ui.service` stop/restore handoff in `hotdogb-dp-session.sh` (`pre_dock` releases `/dev/dri/card0` cleanly before KWin; `post_undock` restarts `nodectl-ui.service` if enabled or classic `hotdogb-stats-screen.service` otherwise), and enabled `nodectl-ui.service` at boot.
+  - Added `ENABLE_NODECTL=1|0` toggle to `scripts/build-arch-rootfs.sh` and packaged **both** `hotdogb-with-nodectl-v2.1.0-aarch64.tar.zst` and `hotdogb-without-nodectl-v2.1.0-aarch64.tar.zst` alongside the shared Linux 7.0 boot/DTBO/modules assets in GitHub Release `v2.1.0`.
+- **Battery Charge-Guard & USB NCM Role-Switch Polish:**
+  - Fixed `hotdogb-charge-guard.sh` 30-second drift log spam (skips hardware reconciliation when `online=0` and allows SMB5 AICL ramping below `CHARGE_CURRENT_UA` without false drift).
+  - Updated `hotdogb-usb-gadget.sh` + added `/etc/udev/rules.d/97-hotdogb-usb-role.rules` to automatically unbind `a600000.usb` in USB-C `host` mode (DP monitor) and re-bind `usb0` (`172.16.42.1/24`) + start `dnsmasq` when switching back to `device` mode (PC USB-C).
+- **Upstream Nura SM8150 De-Slopped Branches Pushed (`git@gitlab.nura.eco:ivana.djajic99/linux.git` -> `sm8150/7.0-wip`):**
+  - `fix/dpu-cmd-cleanup-and-dsc-pp-index` (3 commits), `fix/rpmsg-glink-apr-preprobe-intents` (5 commits incl. upstream backport `5a5a48e788e0` + `announce_before_probe` opt-in), and `fix/sm8150-apr-audio-pd` (1 commit, Draft pending `vayu`/`nabu` PD-mapper check). All new commits passed `checkpatch.pl --strict` (0 errors/warnings/checks) and commit-by-commit bisect compilation.
+
+

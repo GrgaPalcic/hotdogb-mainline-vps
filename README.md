@@ -22,7 +22,7 @@ Built as a **0.63 W idle** fanless ARM64 home server with **Arch Linux ARM (`sys
 | **Hexagon 690 CDSP & ADSP** | ✅ | `remoteproc1` (`cdsp.mdt`, `/dev/fastrpc-cdsp` verified live) + `remoteproc2` (`adsp.mdt`, QDSP6 APR audio services running) |
 | **Built-In Stereo Speakers & Audio** | ✅ | Dual **NXP TFA9874 (`0x0c74`)** amplifiers on `i2c4` (`0x34`/`0x35`) over `QUATERNARY_MI2S_RX` `SD1` (`gpio140`, `3.072 MHz` `S24_LE`) + ALSA UCM2 + **PipeWire / WirePlumber (`S16LE 48 kHz`)** + reliable cold-boot ADSP/PDR audio (`0012`+`0013`) + `snd-usb-audio` + Bluetooth audio |
 | **8 GB RAM + 2 GiB ZRAM + 128 GB UFS 3.0** | ✅ | 7.2 GiB usable RAM + 2 GiB zstd `zram0` swap; **96 GB ext4** on `PARTNAME=userdata` (**177 MB/s** fsync writes, `UFS_HS_G3` + `UFS_PM_LVL_0`, 0 errors) |
-| **Native 90 Hz OLED + S3706A Touch** | ✅ | Qualcomm MDSS/DPU (`0x50000001`) + MIPI DSI `samsung,sofef03f` (**1080×2400 @ 90 Hz**, `underrun=0`), LP hardware backlight (`0..1023`), true DPMS power-off, Synaptics `S3706A` touch |
+| **Native 90 Hz OLED + S3706A Touch (`NodeCtl` or Classic `tmux`)** | ✅ | Qualcomm MDSS/DPU (`0x50000001`) + MIPI DSI `samsung,sofef03f` (**1080×2400 @ 90 Hz**, `underrun=0`), LP hardware backlight (`0..1023`), Synaptics `S3706A` touch, running either **NodeCtl** (native Qt 6 / QML `2400×1080` landscape touch UI via Adreno 640 EGLFS KMS) or the lightweight classic `tmux` OLED console (`ENABLE_NODECTL=1|0`) |
 | **USB-C PD 3.0 + On-Demand KDE Plasma 6.6.4 DP Desktop** | ✅ | `pm8150b_typec` (`port0`: `dual`, PD 3.0, SVID `ff01`), `mdss_dp` (`DP-1`, 2-lane HBR2), **GPU-accelerated KDE Plasma 6.6.4 Wayland (`2560×1440 @ 60 Hz`, `perf_mode=0`, 0 underruns, 0 GPU faults)** with clean kernel-level `DSI-1` <-> `DP-1` switching (`0010`+`0011`) and systemd cgroup teardown on unplug |
 | **WCN3990 Wi-Fi (2.4 & 5 GHz)** | ✅ | `rmtfs` + `tqftpserv` + `qcom_q6v5_mss` + `ath10k_snoc` with device's own packed `board-2.bin` (**780 Mbps 80 MHz 5 GHz**, deterministic stable MAC + `wifi.powersave=2` for low-latency 24/7 SSH) |
 | **WCN3990 Bluetooth 5.1 (`btqca`)** | ✅ | `uart13` (`ttyHS0` + `hci_uart` + `btqca`, `crbtfw21.tlv`/`crnv21.bin` from `bluetooth_b`), BlueZ, deterministic BD_ADDR, live BT keyboard + mouse + audio verified |
@@ -175,16 +175,25 @@ See [docs/MAINLINE-VPS-GUIDE.md](docs/MAINLINE-VPS-GUIDE.md) for the complete en
 │   ├── build-vps-rootfs.sh           # Native x86_64 apk.static Alpine 3.21 ARM64 rootfs builder (RSA/SHA-256 verified)
 │   ├── hotdogb-ab-deploy.sh          # Safe hands-free Dual-Linux Slot A/B kernel deployer (Golden-slot guard + AVB check)
 │   └── fix-win11-adb-guid.ps1        # Windows 11 LineageOS USB ADB GUID helper
-├── rootfs-overlay/usr/local/bin/
-│   ├── hotdogb-bt-init.sh            # WCN3990 Bluetooth 5.1 deterministic BD_ADDR initializer
-│   ├── hotdogb-charge-guard.sh       # 24/7 50–60% + 45 °C battery protection daemon
-│   ├── hotdogb-console.sh            # Split-screen OLED/DP tmux console (top dash + bottom terminal)
-│   ├── hotdogb-dp-session.sh         # On-demand DRM/Wayland DP/HDMI external monitor session (seatd + cage + foot)
-│   ├── hotdogb-thermal-cap.sh        # 4-tier TSENS CPU + battery thermal frequency cap daemon
-│   ├── hotdogb-stats-screen.sh       # Dynamic 90 Hz 1080×2400 OLED VPS stats dashboard + true DPMS sleep
-│   ├── hotdogb-touch-ctrl.py         # Supervised Synaptics S3706A touch + Vol/Power + keyboard wake controller
-│   ├── hotdogb-dash                  # Live dashboard, DP session, autologin & backlight runtime CLI
-│   └── hotdogb-prepare-board.py      # Packs device bdwlan.* BDFs into ath10k board-2.bin
+├── nodectl/
+│   ├── CMakeLists.txt                # Native Qt 6.12 / QML 2400x1080 landscape OLED touch UI
+│   ├── src/                          # C++20 SystemTelemetry, WorkloadsManager, BluetoothManager, TerminalSession
+│   └── qml/                          # Overview, Workloads, Device, Bluetooth, Terminal + split keyboard, Sleep overlay
+├── rootfs-overlay/
+│   ├── etc/nodectl/kms.json          # Qt 6 EGLFS KMS output config (DSI-1 primary, DP-1 off)
+│   ├── etc/systemd/system/nodectl-ui.service # Boot-time NodeCtl systemd unit (yields cleanly to DP Plasma 6)
+│   ├── etc/wireplumber/wireplumber.conf.d/51-qcom-hotdogb.conf # QDSP6 S16LE 48 kHz PipeWire format pin
+│   └── usr/local/bin/
+│       ├── nodectl-launch.sh         # EGLFS + raw Synaptics S3706A touch launcher for NodeCtl
+│       ├── hotdogb-bt-init.sh        # WCN3990 Bluetooth 5.1 deterministic BD_ADDR initializer
+│       ├── hotdogb-charge-guard.sh   # 24/7 50–60% + 45 °C battery protection daemon (AICL-aware)
+│       ├── hotdogb-console.sh        # Classic split-screen OLED/DP tmux console (without-NodeCtl variant)
+│       ├── hotdogb-dp-session.sh     # On-demand KDE Plasma 6 DP session controller (auto-handoff with NodeCtl)
+│       ├── hotdogb-thermal-cap.sh    # 4-tier TSENS CPU + battery thermal frequency cap daemon
+│       ├── hotdogb-stats-screen.sh   # Classic dynamic 90 Hz 1080×2400 OLED VPS stats dashboard
+│       ├── hotdogb-touch-ctrl.py     # Classic Synaptics S3706A touch + Vol/Power wake controller
+│       ├── hotdogb-dash              # Live classic dashboard, DP session, autologin & backlight CLI
+│       └── hotdogb-prepare-board.py  # Packs device bdwlan.* BDFs into ath10k board-2.bin
 └── docs/
     └── MAINLINE-VPS-GUIDE.md         # Full bring-up engineering log & hardware contracts
 ```

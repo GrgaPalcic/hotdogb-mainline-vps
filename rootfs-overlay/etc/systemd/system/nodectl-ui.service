@@ -1,0 +1,27 @@
+[Unit]
+Description=NodeCtl 2400x1080 OLED Touch VPS Console (Qt6 EGLFS)
+After=systemd-user-sessions.service dbus.service NetworkManager.service bluetooth.service docker.service
+Conflicts=getty@tty1.service hotdogb-stats-screen.service hotdogb-touch-ctrl.service hotdogb-dp-session.service
+ConditionPathExists=/usr/local/bin/nodectl
+
+[Service]
+Type=simple
+User=onevps
+Group=onevps
+SupplementaryGroups=video render input audio docker wheel
+PAMName=login
+TTYPath=/dev/tty1
+StandardInput=tty
+StandardOutput=journal
+StandardError=journal
+TTYReset=yes
+TTYVHangup=yes
+Environment=HOME=/home/onevps
+ExecStartPre=+/bin/sh -c 'chvt 1 2>/dev/null || true'
+ExecStart=/usr/local/bin/nodectl-launch.sh
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=5
+
+[Install]
+WantedBy=multi-user.target
